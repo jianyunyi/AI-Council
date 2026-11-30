@@ -21,7 +21,7 @@ test('administrator session persists without exposing its token to browser scrip
   expect(cookie?.sameSite).toBe('Strict')
 
   await page.reload()
-  await expect(page.getByRole('link', {name: '用户管理', exact: true})).toBeVisible()
+  await expect(page.getByRole('link', {name: '用户与权限', exact: true})).toBeVisible()
   const me = await page.request.get('/api/v1/auth/me')
   expect(me.status()).toBe(200)
   const identity = (await me.json()).data
@@ -45,9 +45,10 @@ test('administrator creates a reader role and user, then enforces disablement an
   const roleName = `reader-${suffix}`
   const subject = `reader-user-${suffix}`
   await signIn(page, admin.subject, admin.password)
-  await page.getByRole('link', {name: '用户管理', exact: true}).click()
+  await page.getByRole('link', {name: '用户与权限', exact: true}).click()
   await expect(page).toHaveURL(/\/admin\/users\/?$/)
 
+  await page.getByRole('button', {name: '＋ 新建角色', exact: true}).click()
   await page.getByLabel('角色名称', {exact: true}).fill(roleName)
   await page.getByRole('checkbox', {name: 'task:read', exact: true}).check()
   await page.getByRole('checkbox', {name: 'workspace:read', exact: true}).check()
@@ -56,6 +57,7 @@ test('administrator creates a reader role and user, then enforces disablement an
   expect((await roleCreated).status()).toBe(201)
   await expect(page.getByText(roleName, {exact: true}).first()).toBeVisible()
 
+  await page.getByRole('button', {name: '＋ 新建用户', exact: true}).click()
   await page.getByLabel('账号', {exact: true}).fill(subject)
   await page.getByLabel('初始密码', {exact: true}).fill(fixturePassword)
   await page.getByRole('checkbox', {name: `分配初始角色 ${roleName}`, exact: true}).check()
@@ -63,7 +65,10 @@ test('administrator creates a reader role and user, then enforces disablement an
   await page.getByRole('button', {name: '创建用户', exact: true}).click()
   expect((await userCreated).status()).toBe(201)
   await expect(page.getByRole('row').filter({hasText: subject})).toBeVisible()
+  await page.getByRole('button', {name: '＋ 新建用户', exact: true}).click()
+  await expect(page.getByLabel('账号', {exact: true})).toHaveValue('')
   await expect(page.getByLabel('初始密码', {exact: true})).toHaveValue('')
+  await page.getByRole('button', {name: '取消', exact: true}).click()
 
   const userPath = `/api/v1/admin/users/${encodeURIComponent(subject)}`
   const disabled = await page.request.patch(userPath, {data: {disabled: true}})
@@ -88,15 +93,15 @@ test('administrator creates a reader role and user, then enforces disablement an
     const me = await readerPage.request.get('/api/v1/auth/me')
     expect(me.status()).toBe(200)
     expect((await me.json()).data).toMatchObject({subject, roles: [roleName], permissions: ['task:read', 'workspace:read']})
-    await expect(readerPage.getByRole('link', {name: '用户管理', exact: true})).toHaveCount(0)
+    await expect(readerPage.getByRole('link', {name: '用户与权限', exact: true})).toHaveCount(0)
     expect((await readerPage.request.get('/api/v1/workspaces')).status()).toBe(200)
     expect((await readerPage.request.get('/api/v1/admin/users')).status()).toBe(403)
     expect((await readerPage.request.get('/api/v1/admin/roles')).status()).toBe(403)
     expect((await readerPage.request.post('/api/v1/tasks', {data: {}})).status()).toBe(403)
 
     await readerPage.goto('/admin/users')
-    await expect(readerPage.getByRole('button', {name: '创建用户', exact: true})).toHaveCount(0)
-    await expect(readerPage.getByRole('button', {name: '创建角色', exact: true})).toHaveCount(0)
+    await expect(readerPage.getByRole('button', {name: '＋ 新建用户', exact: true})).toHaveCount(0)
+    await expect(readerPage.getByRole('button', {name: '＋ 新建角色', exact: true})).toHaveCount(0)
     await expect(readerPage.getByRole('alert').first()).toBeVisible()
   } finally {
     await readerContext.close()
@@ -110,7 +115,7 @@ test('logout clears the browser session and revokes the old cookie', async ({pag
   const loggedOut = page.waitForResponse(response => response.url().endsWith('/api/v1/auth/logout') && response.request().method() === 'POST')
   await page.getByRole('button', {name: '退出登录', exact: true}).click()
   expect((await loggedOut).status()).toBe(204)
-  await expect(page.getByRole('link', {name: '用户管理', exact: true})).toHaveCount(0)
+  await expect(page.getByRole('link', {name: '用户与权限', exact: true})).toHaveCount(0)
   expect((await context.cookies()).some(value => value.name === sessionCookieName)).toBe(false)
   expect((await page.request.get('/api/v1/auth/me')).status()).toBe(401)
 
