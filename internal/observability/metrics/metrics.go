@@ -35,7 +35,7 @@ type Metrics struct {
 	AuthFailures, PermissionDenials, RateLimited           atomic.Uint64
 	ProviderCalls, ProviderErrors, ProviderRetries         atomic.Uint64
 	ProviderEstimatedCostMicros                            atomic.Int64
-	providers                                              [4]providerMetrics
+	providers                                              [5]providerMetrics
 	SQLiteLockContentions                                  atomic.Uint64
 	SQLiteLockWaitCount, SQLiteLockWaitNanos               atomic.Uint64
 	SQLiteLockWaitBuckets                                  [len(requestDurationBuckets) + 1]atomic.Uint64
@@ -142,13 +142,15 @@ func providerIndex(name string) int {
 		return 1
 	case "deepseek":
 		return 2
-	default:
+	case "magpie":
 		return 3
+	default:
+		return 4
 	}
 }
 
 func providerName(index int) string {
-	return [...]string{"openai", "anthropic", "deepseek", "other"}[index]
+	return [...]string{"openai", "anthropic", "deepseek", "magpie", "other"}[index]
 }
 
 func (m *Metrics) Handler(w http.ResponseWriter, _ *http.Request) {

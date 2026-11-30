@@ -27,6 +27,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 	"github.com/aicouncil/aicouncil/internal/provider/anthropic"
 	"github.com/aicouncil/aicouncil/internal/provider/deepseek"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	"github.com/aicouncil/aicouncil/internal/provider/openai"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	identitysvc "github.com/aicouncil/aicouncil/internal/security/identity"
@@ -89,7 +90,8 @@ func main() {
 	if err := migrateLegacyOwnership(context.Background(), db, auth.BootstrapSubject); err != nil {
 		panic(err)
 	}
-	api := transport.NewPersistentAPI(db)
+	magpieBaseURL := envOr("MAGPIE_BASE_URL", magpie.DefaultBaseURL)
+	api := transport.NewPersistentAPI(db).WithMagpieBaseURL(magpieBaseURL)
 	// Pin the artifact root beside the database (same data volume) so verification
 	// artifacts survive container recreation and the backup tool can find them.
 	// Default: <dir of --db>/artifacts. Override with AICOUNCIL_ARTIFACT_ROOT.
@@ -205,6 +207,8 @@ func main() {
 					return provider.WithCostMeter(deepseek.New(deepseek.Config{APIKey: secret, Model: slot.Model}), api.Metrics()), nil
 				case "anthropic":
 					return provider.WithCostMeter(anthropic.New(anthropic.Config{APIKey: secret, Model: slot.Model}), api.Metrics()), nil
+				case "magpie":
+					return provider.WithCostMeter(magpie.New(magpie.Config{APIKey: secret, BaseURL: magpieBaseURL, Model: slot.Model}), api.Metrics()), nil
 				}
 				return nil, fmt.Errorf("unsupported provider %q", slot.Provider)
 			})
@@ -380,6 +384,9 @@ func configuredWorkflow(collector *metrics.Metrics) *councilengine.Workflow {
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		credentials["anthropic"] = modelCredential{Key: key, Model: envOr("ANTHROPIC_MODEL", "claude-3-5-sonnet")}
 	}
+	if key, model := os.Getenv("MAGPIE_API_KEY"), strings.TrimSpace(os.Getenv("MAGPIE_MODEL")); key != "" && model != "" {
+		credentials["magpie"] = modelCredential{Key: key, Model: model}
+	}
 	return configuredWorkflowFor(credentials, collector)
 }
 
@@ -391,7 +398,7 @@ type modelCredential struct {
 func configuredWorkflowFor(credentials map[string]modelCredential, collector *metrics.Metrics) *councilengine.Workflow {
 	items := make([]provider.ModelProvider, 0, len(credentials))
 	seats := make([]councilengine.Seat, 0, len(credentials))
-	for _, name := range []string{"openai", "deepseek", "anthropic"} {
+	for _, name := range []string{"openai", "deepseek", "anthropic", "magpie"} {
 		credential, ok := credentials[name]
 		if !ok || credential.Key == "" || credential.Model == "" {
 			continue
@@ -404,6 +411,8 @@ func configuredWorkflowFor(credentials map[string]modelCredential, collector *me
 			items = append(items, provider.WithCostMeter(deepseek.New(deepseek.Config{APIKey: credential.Key, Model: model}), collector))
 		case "anthropic":
 			items = append(items, provider.WithCostMeter(anthropic.New(anthropic.Config{APIKey: credential.Key, Model: model}), collector))
+		case "magpie":
+			items = append(items, provider.WithCostMeter(magpie.New(magpie.Config{APIKey: credential.Key, BaseURL: envOr("MAGPIE_BASE_URL", magpie.DefaultBaseURL), Model: model}), collector))
 		}
 		seats = append(seats, councilengine.Seat{ID: name, Provider: name, Model: model, Role: "proposer"})
 	}

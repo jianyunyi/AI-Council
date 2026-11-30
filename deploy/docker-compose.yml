@@ -87,6 +87,9 @@ services:
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      MAGPIE_API_KEY: ${MAGPIE_API_KEY:-}
+      MAGPIE_MODEL: ${MAGPIE_MODEL:-}
+      MAGPIE_BASE_URL: ${MAGPIE_BASE_URL:-http://127.0.0.1:3425/v1}
     volumes:
       - council-data:/app/.data
     healthcheck:

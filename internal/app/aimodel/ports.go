@@ -10,7 +10,7 @@ import (
 type ProfileInfo struct {
 	ID           string
 	Name         string
-	ProviderType string // "openai" | "anthropic" | "deepseek"
+	ProviderType string // "openai" | "anthropic" | "deepseek" | "magpie"
 	Enabled      bool
 	HasKey       bool
 }

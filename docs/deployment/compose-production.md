@@ -41,8 +41,23 @@ container mount, not host paths. Keep `deploy/.env`, certificates, private keys,
 and all provider credentials out of source control.
 
 `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `ANTHROPIC_API_KEY` are optional.
-Their matching `*_MODEL` values are optional model overrides. Configure only
-providers that the installation is allowed to use; Council needs its egress
+Their matching `*_MODEL` values are optional model overrides. For environment-
+configured Magpie, set both `MAGPIE_API_KEY` and `MAGPIE_MODEL`; the latter uses
+Magpie's `provider/model` ID. `MAGPIE_BASE_URL` is server-side configuration and
+defaults to `http://127.0.0.1:3425/v1`.
+
+That loopback default works when Council and Magpie share a host network
+namespace. In this Compose stack, `127.0.0.1` is the Council container itself,
+not the Docker host. To reach a host-installed Magpie, set `MAGPIE_BASE_URL` to
+an address reachable from Council (on Linux, a local Compose override may map
+`host.docker.internal` to `host-gateway`). Magpie must listen on a reachable
+interface; network access requires an enabled Magpie Gateway Key. Put that key
+in the Magpie profile's Gateway Key field or `MAGPIE_API_KEY`, and restrict the
+Magpie listener with its allowed-address controls and the host firewall. Treat
+`MAGPIE_BASE_URL` as a trusted server-side destination: Council sends the
+Gateway Key and request payload there. Use only trusted endpoints and HTTPS
+across untrusted networks. Do not publish the Magpie port publicly. Configure
+only providers that the installation is allowed to use; Council needs its egress
 network for these API calls.
 
 ## Validate and start
@@ -95,7 +110,7 @@ routes without access controls.
 Council exports bounded-cardinality HTTP status and latency, authentication
 failure, permission denial, rate-limit, task, Council run, approval, Runner
 execution latency/failure, and Provider call/error/retry/cost metrics. Provider
-labels are restricted to `openai`, `anthropic`, `deepseek`, or `other`; request,
+labels are restricted to `openai`, `anthropic`, `deepseek`, `magpie`, or `other`; request,
 user, workspace, task, model, and credential values are never used as labels.
 It also reports SQLite busy/locked errors and the time spent waiting before
 those errors were returned.

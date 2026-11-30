@@ -11,6 +11,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 	"github.com/aicouncil/aicouncil/internal/provider/anthropic"
 	"github.com/aicouncil/aicouncil/internal/provider/deepseek"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	"github.com/aicouncil/aicouncil/internal/provider/openai"
 	"github.com/aicouncil/aicouncil/internal/storage/sqlite"
 )
@@ -54,6 +55,8 @@ func (ad groupProviderAdapter) Generate(ctx context.Context, req group.InvokeReq
 		p = deepseek.New(deepseek.Config{APIKey: secret, Model: view.Model})
 	case "anthropic":
 		p = anthropic.New(anthropic.Config{APIKey: secret, Model: view.Model})
+	case "magpie":
+		p = magpie.New(magpie.Config{APIKey: secret, BaseURL: a.magpieBaseURL, Model: view.Model})
 	default:
 		return group.InvokeResult{}, fmt.Errorf("unsupported provider %q", profile.Provider)
 	}
@@ -114,6 +117,8 @@ func (ad groupProviderAdapter) GenerateForProfile(ctx context.Context, profileID
 		p = deepseek.New(deepseek.Config{APIKey: secret, Model: model})
 	case "anthropic":
 		p = anthropic.New(anthropic.Config{APIKey: secret, Model: model})
+	case "magpie":
+		p = magpie.New(magpie.Config{APIKey: secret, BaseURL: a.magpieBaseURL, Model: model})
 	default:
 		return group.InvokeResult{}, fmt.Errorf("unsupported provider %q", profile.Provider)
 	}

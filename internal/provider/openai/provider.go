@@ -9,30 +9,35 @@ import (
 )
 
 type Config struct {
-	APIKey     string
-	BaseURL    string
-	Model      string
-	HTTPClient *http.Client
+	APIKey       string
+	BaseURL      string
+	Model        string
+	ProviderName string
+	HTTPClient   *http.Client
 }
 
 type Provider struct {
-	apiKey  string
-	baseURL string
-	model   string
-	client  *http.Client
+	apiKey       string
+	baseURL      string
+	model        string
+	providerName string
+	client       *http.Client
 }
 
 func New(cfg Config) *Provider {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://api.openai.com/v1"
 	}
+	if cfg.ProviderName == "" {
+		cfg.ProviderName = "openai"
+	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
-	return &Provider{apiKey: cfg.APIKey, baseURL: cfg.BaseURL, model: cfg.Model, client: cfg.HTTPClient}
+	return &Provider{apiKey: cfg.APIKey, baseURL: cfg.BaseURL, model: cfg.Model, providerName: cfg.ProviderName, client: cfg.HTTPClient}
 }
 
-func (p *Provider) Name() string { return "openai" }
+func (p *Provider) Name() string { return p.providerName }
 
 type response struct {
 	ID     string `json:"id"`

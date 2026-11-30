@@ -23,6 +23,16 @@ func TestDesktopAppPersistsProviderKeyWithoutExposingIt(t *testing.T) {
 	if err := app.SaveProviderKey("openai", "provider-secret"); err != nil {
 		t.Fatalf("SaveProviderKey() error = %v", err)
 	}
+	if err := app.SaveProviderKey("magpie", "gateway-secret"); err != nil {
+		t.Fatalf("SaveProviderKey() for Magpie failed")
+	}
+	environment, err := app.providerEnvironment()
+	if err != nil {
+		t.Fatalf("providerEnvironment() error = %v", err)
+	}
+	if environment["MAGPIE_API_KEY"] != "gateway-secret" {
+		t.Fatal("Magpie Gateway Key was not injected for Council")
+	}
 	if err := app.SaveProviderKey("unknown", "provider-secret"); err == nil {
 		t.Fatal("SaveProviderKey() accepted an unknown provider")
 	}

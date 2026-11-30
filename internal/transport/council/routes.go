@@ -23,6 +23,7 @@ import (
 	councilengine "github.com/aicouncil/aicouncil/internal/council"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/observability/metrics"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	providerkeysvc "github.com/aicouncil/aicouncil/internal/security/providerkeys"
 	workspaceaccess "github.com/aicouncil/aicouncil/internal/security/workspaceaccess"
@@ -34,27 +35,28 @@ import (
 )
 
 type API struct {
-	mu              sync.Mutex
-	tasks           map[string]*task
+	mu               sync.Mutex
+	tasks            map[string]*task
 	taskExternalKeys map[string]string // P8: push-down idempotency key -> task ID
-	rejections      map[string][]sqlite.TaskRejectionRecord
-	nextID          int64
-	workspaces      map[string]workspace
-	db              *gorm.DB
-	eventRepo       *sqlite.EventRepository
-	approvalRepo    *sqlite.ApprovalRepository
-	artifactRepo    *sqlite.ArtifactRepository
-	runnerClient    runClient
-	council         appTask.CouncilPort
-	councilFactory  func(context.Context, string, string) (appTask.CouncilPort, error)
-	councilRoles    *sqlite.CouncilRolesRepository
-	aiModels        *aimodel.Service
-	groups          *group.Service
-	providerKeys    *providerkeysvc.Service
-	signer          *approval.Signer
-	workspaceAccess *workspaceaccess.Service
-	metrics         *metrics.Metrics
-	readinessChecks []func(context.Context) error
+	rejections       map[string][]sqlite.TaskRejectionRecord
+	nextID           int64
+	workspaces       map[string]workspace
+	db               *gorm.DB
+	eventRepo        *sqlite.EventRepository
+	approvalRepo     *sqlite.ApprovalRepository
+	artifactRepo     *sqlite.ArtifactRepository
+	runnerClient     runClient
+	council          appTask.CouncilPort
+	councilFactory   func(context.Context, string, string) (appTask.CouncilPort, error)
+	councilRoles     *sqlite.CouncilRolesRepository
+	aiModels         *aimodel.Service
+	groups           *group.Service
+	providerKeys     *providerkeysvc.Service
+	magpieBaseURL    string
+	signer           *approval.Signer
+	workspaceAccess  *workspaceaccess.Service
+	metrics          *metrics.Metrics
+	readinessChecks  []func(context.Context) error
 }
 type runClient interface {
 	ExecuteApprovedPlan(context.Context, *runnerv1.ExecuteApprovedPlanRequest, ...grpc.CallOption) (*runnerv1.ExecuteApprovedPlanResponse, error)
@@ -135,7 +137,7 @@ type approvalRequest struct {
 }
 
 func NewAPI() *API {
-	return &API{tasks: map[string]*task{}, taskExternalKeys: map[string]string{}, rejections: map[string][]sqlite.TaskRejectionRecord{}, workspaces: map[string]workspace{}, metrics: metrics.New()}
+	return &API{tasks: map[string]*task{}, taskExternalKeys: map[string]string{}, rejections: map[string][]sqlite.TaskRejectionRecord{}, workspaces: map[string]workspace{}, metrics: metrics.New(), magpieBaseURL: magpie.DefaultBaseURL}
 }
 func NewPersistentAPI(db *gorm.DB) *API {
 	a := NewAPI()
@@ -236,6 +238,15 @@ func (a *API) WithCouncilRoles(repo *sqlite.CouncilRolesRepository) *API {
 }
 func (a *API) WithProviderKeys(service *providerkeysvc.Service) *API {
 	a.providerKeys = service
+	return a
+}
+
+// WithMagpieBaseURL installs the server-controlled Magpie Gateway endpoint.
+// Provider profiles may supply a gateway key, but never an arbitrary URL.
+func (a *API) WithMagpieBaseURL(baseURL string) *API {
+	if baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/"); baseURL != "" {
+		a.magpieBaseURL = baseURL
+	}
 	return a
 }
 
@@ -614,6 +625,7 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	writeData(w, 200, t)
 }
+
 // execFailure is a typed core failure carrying the exact HTTP status,
 // code and message the handlers have always produced. The cores below
 // return it; handlers map it back with writeErr, so behavior is
