@@ -111,19 +111,25 @@ func main() {
 		}
 		api = api.WithApprovalSigner(signer)
 	}
+	// PROVIDER_KEY_ENCRYPTION_KEY is required (P10.3): it backs the
+	// per-user Provider Keys and the profile source feeding the P8/P9
+	// group wiring below, which is now installed unconditionally. Fail
+	// fast instead of silently starting without push-down/results.
 	var providerKeyService *providerkeysvc.Service
-	if rawKey := os.Getenv("PROVIDER_KEY_ENCRYPTION_KEY"); rawKey != "" {
-		masterKey, decodeErr := hex.DecodeString(rawKey)
-		if decodeErr != nil || len(masterKey) != 32 {
-			panic("PROVIDER_KEY_ENCRYPTION_KEY must be exactly 64 hexadecimal characters")
-		}
-		keyService, serviceErr := providerkeysvc.New(db, masterKey)
-		if serviceErr != nil {
-			panic(serviceErr)
-		}
-		providerKeyService = keyService
-		api.WithProviderKeys(keyService)
+	rawProviderKey := os.Getenv("PROVIDER_KEY_ENCRYPTION_KEY")
+	if rawProviderKey == "" {
+		panic("PROVIDER_KEY_ENCRYPTION_KEY must be set (64 hexadecimal characters): required for per-user Provider Keys and group push-down/results")
 	}
+	masterKey, decodeErr := hex.DecodeString(rawProviderKey)
+	if decodeErr != nil || len(masterKey) != 32 {
+		panic("PROVIDER_KEY_ENCRYPTION_KEY must be exactly 64 hexadecimal characters")
+	}
+	keyService, serviceErr := providerkeysvc.New(db, masterKey)
+	if serviceErr != nil {
+		panic(serviceErr)
+	}
+	providerKeyService = keyService
+	api.WithProviderKeys(keyService)
 	if workflow := configuredWorkflow(api.Metrics()); workflow != nil {
 		api.WithCouncil(workflow)
 	}
@@ -166,20 +172,22 @@ func main() {
 		}
 		return out, nil
 	}
-	// Part B P8: red-team gate + D1 approval + push-down. Needs the
-	// provider key service (seat resolution reads profiles); without it
-	// push-down stays disabled and groups keep the exact P7 behavior.
-	if groupService != nil && providerKeyService != nil {
-		resolver := roles.NewResolver(councilRolesRepo, profileSource)
-		transport.InstallGroupPushdown(api, groupService, resolver)
-		// Part B P9: result copy-up + result review over the Part A
-		// artifact store. Without it, requirements keep the exact P8
-		// behavior at executed/execution_failed.
-		transport.InstallGroupResults(api, groupService)
-		groupService.SetMirrorContext(workerCtx)
-		if err := groupService.ResumeMirrors(workerCtx); err != nil {
-			slog.Warn("resume group pushdown mirrors", "error", err)
-		}
+	// Part B P8: red-team gate + D1 approval + push-down, and Part B
+	// P9: result copy-up + result review over the Part A artifact
+	// store. P10.3: the wiring is unconditional — the provider key
+	// service is required above, so the resolver's profile source is
+	// always live — and startup fails fast when a dependency is
+	// missing, instead of silently keeping the P7/P8 behavior.
+	resolver := roles.NewResolver(councilRolesRepo, profileSource)
+	if err := transport.InstallGroupPushdown(api, groupService, resolver); err != nil {
+		panic(err)
+	}
+	if err := transport.InstallGroupResults(api, groupService); err != nil {
+		panic(err)
+	}
+	groupService.SetMirrorContext(workerCtx)
+	if err := groupService.ResumeMirrors(workerCtx); err != nil {
+		slog.Warn("resume group pushdown mirrors", "error", err)
 	}
 	if providerKeyService != nil && rbacService != nil {
 		api.WithCouncilFactory(func(ctx context.Context, ownerID string, workspaceID string) (appTask.CouncilPort, error) {
