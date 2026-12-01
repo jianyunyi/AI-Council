@@ -600,8 +600,8 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// A workflow built from role assignments carries the resolved-config
-	// snapshot. Persist it atomically with the first ANALYZING transition
-	// below, rather than exposing it while the task is still DRAFT.
+	// snapshot. Persist it atomically with the first ANALYZING claim, before
+	// any provider calls, rather than exposing it while the task is still DRAFT.
 	var councilSnapshot []byte
 	if snapshotter, ok := council.(interface{ CouncilSnapshot() []byte }); ok && a.councilRoles != nil {
 		if snapshot := snapshotter.CouncilSnapshot(); len(snapshot) > 0 {
@@ -628,16 +628,13 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	var plan schema.ExecutionPlan
 	if council != nil {
-		a.metrics.CouncilRuns.Add(1)
-		if err := council.Analyze(r.Context(), requirement); err != nil {
-			a.metrics.CouncilFailures.Add(1)
-			writeErr(w, http.StatusBadGateway, "council_unavailable", err.Error())
-			return
-		}
+		// Claim the task durably before invoking Analyze: independent API
+		// instances may have stale DRAFT caches, so the row-version CAS is the
+		// shared boundary that prevents duplicate Council work and billing.
 		a.mu.Lock()
 		if t.State != "DRAFT" {
 			a.mu.Unlock()
-			writeErr(w, 409, "invalid_state", "task already started")
+			writeErr(w, http.StatusConflict, "invalid_state", "task already started")
 			return
 		}
 		var transitionErr error
@@ -646,9 +643,37 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		} else {
 			transitionErr = a.transitionTask(t, "ANALYZING")
 		}
+		a.mu.Unlock()
 		if transitionErr != nil {
-			a.mu.Unlock()
 			writeTaskPersistenceErr(w, transitionErr)
+			return
+		}
+
+		a.metrics.CouncilRuns.Add(1)
+		if err := council.Analyze(r.Context(), requirement); err != nil {
+			a.metrics.CouncilFailures.Add(1)
+			active, transitionErr := a.failCouncilRun(t.ID)
+			if transitionErr != nil {
+				writeTaskPersistenceErr(w, transitionErr)
+				return
+			}
+			if !active {
+				writeErr(w, http.StatusConflict, "task_not_active", "task is no longer active")
+				return
+			}
+			writeErr(w, http.StatusBadGateway, "council_unavailable", err.Error())
+			return
+		}
+		// A concurrent cancellation can win while Analyze is running. Refresh
+		// persistent state before allowing the next provider stage.
+		a.mu.Lock()
+		if a.db != nil {
+			a.refreshTask(t.ID)
+			t = a.taskForMutation(t.ID)
+		}
+		if t == nil || !councilRunActive(t.State) {
+			a.mu.Unlock()
+			writeErr(w, http.StatusConflict, "task_not_active", "task is no longer active")
 			return
 		}
 		a.mu.Unlock()
@@ -663,18 +688,14 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 				if state == "ANALYZING" {
 					return nil
 				}
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				return a.transitionTask(t, state)
+				return a.advanceCouncilStage(t.ID, state)
 			}), eventSink)
 		} else if progressCouncil, ok := council.(appTask.ProgressingWorkspaceCouncilPort); ok {
 			plan, err = progressCouncil.DeliberateWithWorkspaceProgress(r.Context(), requirement, workspaceFiles, func(state string) error {
 				if state == "ANALYZING" {
 					return nil
 				}
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				return a.transitionTask(t, state)
+				return a.advanceCouncilStage(t.ID, state)
 			})
 		} else if workspaceCouncil, ok := council.(appTask.WorkspaceCouncilPort); ok {
 			plan, err = workspaceCouncil.DeliberateWithWorkspace(r.Context(), requirement, workspaceFiles)
@@ -683,17 +704,7 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			a.metrics.CouncilFailures.Add(1)
-			a.mu.Lock()
-			if a.db != nil {
-				a.refreshTask(t.ID)
-			}
-			current := a.taskForMutation(t.ID)
-			active := current != nil && councilRunActive(current.State)
-			var transitionErr error
-			if active {
-				transitionErr = a.transitionTask(current, "FAILED")
-			}
-			a.mu.Unlock()
+			active, transitionErr := a.failCouncilRun(t.ID)
 			if transitionErr != nil {
 				writeTaskPersistenceErr(w, transitionErr)
 				return
@@ -742,6 +753,35 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, 200, t)
+}
+
+// advanceCouncilStage applies a stage transition to the latest local snapshot,
+// preserving runtime events appended while the Council call was in flight. The
+// persistent row-version CAS still detects writes from other API instances.
+func (a *API) advanceCouncilStage(id, state string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	current := a.taskForMutation(id)
+	if current == nil || !councilRunActive(current.State) {
+		return errCouncilTaskInactive
+	}
+	return a.transitionTask(current, state)
+}
+
+// failCouncilRun terminally marks a claimed run after Analyze/Deliberate fails
+// or its request context is cancelled. A concurrent CANCELLED/completed state
+// wins; this helper never overwrites it.
+func (a *API) failCouncilRun(id string) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.db != nil {
+		a.refreshTask(id)
+	}
+	current := a.taskForMutation(id)
+	if current == nil || !councilRunActive(current.State) {
+		return false, nil
+	}
+	return true, a.transitionTask(current, "FAILED")
 }
 
 // execFailure is a typed core failure carrying the exact HTTP status,

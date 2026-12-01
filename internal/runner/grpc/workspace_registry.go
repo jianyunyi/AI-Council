@@ -109,15 +109,16 @@ func (r *WorkspaceRegistry) Register(id, relativePath string) (string, error) {
 	candidate := filepath.Join(r.root, filepath.Clean(relativePath))
 	opened, lineage, err := r.openWorkspaceLineage(candidate)
 	if err != nil {
-		if existingErr == nil {
-			return "", ErrWorkspaceIDRebound
-		}
-		return "", ErrWorkspacePathOutsideRoot
+		return "", workspaceRegistrationPathError(err, existingErr == nil)
 	}
 	defer opened.Close()
 	resolved := candidate
 	if pinned := r.workspaces[id]; pinned != nil {
-		if !sameRoot(pinned.Handle(), opened) {
+		same, sameErr := sameRoot(pinned.Handle(), opened)
+		if sameErr != nil {
+			return "", workspaceRegistrationPathError(sameErr, existingErr == nil)
+		}
+		if !same {
 			return "", ErrWorkspaceIDRebound
 		}
 	}
@@ -162,16 +163,13 @@ func (r *WorkspaceRegistry) Register(id, relativePath string) (string, error) {
 			return err
 		}
 		for _, other := range registered {
-			if err := r.validatePinned(other); err != nil {
-				return err
-			}
 			if other.WorkspaceID == id {
+				if err := r.validatePinned(other); err != nil {
+					return err
+				}
 				continue
 			}
-			if capabilityOverlap(lineage, r.lineages[other.WorkspaceID]) {
-				return ErrWorkspacePathAlreadyRegistered
-			}
-			overlap, overlapErr := r.pathsOverlap(other.CanonicalRoot, resolved)
+			overlap, overlapErr := r.registeredWorkspaceOverlaps(other, lineage, resolved)
 			if overlapErr != nil {
 				return overlapErr
 			}
@@ -229,28 +227,28 @@ func (r *WorkspaceRegistry) ResolveGuard(id string) (*pathguard.Guard, error) {
 	}
 	current, lineage, err := r.openWorkspaceLineage(row.CanonicalRoot)
 	if err != nil {
-		return nil, ErrWorkspacePathOutsideRoot
+		return nil, normalizeWorkspacePathError(err)
 	}
 	defer current.Close()
 	pinned := r.workspaces[id]
-	if pinned != nil && (pinned.Root() != row.CanonicalRoot || !sameRoot(pinned.Handle(), current)) {
-		return nil, ErrWorkspacePathOutsideRoot
+	if pinned != nil {
+		if pinned.Root() != row.CanonicalRoot {
+			return nil, ErrWorkspacePathOutsideRoot
+		}
+		same, sameErr := sameRoot(pinned.Handle(), current)
+		if sameErr != nil {
+			return nil, normalizeWorkspacePathError(sameErr)
+		}
+		if !same {
+			return nil, ErrWorkspacePathOutsideRoot
+		}
 	}
 	var registered []sqlite.RunnerWorkspaceRecord
 	if err := r.db.Where("workspace_id <> ?", id).Find(&registered).Error; err != nil {
 		return nil, err
 	}
 	for _, other := range registered {
-		if err := r.validatePinned(other); err != nil {
-			return nil, err
-		}
-		if capabilityOverlap(lineage, r.lineages[other.WorkspaceID]) {
-			return nil, ErrWorkspacePathAlreadyRegistered
-		}
-		if pinned != nil && capabilityOverlap(r.lineages[id], r.lineages[other.WorkspaceID]) {
-			return nil, ErrWorkspacePathAlreadyRegistered
-		}
-		overlap, overlapErr := r.pathsOverlap(other.CanonicalRoot, row.CanonicalRoot)
+		overlap, overlapErr := r.registeredWorkspaceOverlaps(other, lineage, row.CanonicalRoot)
 		if overlapErr != nil {
 			return nil, overlapErr
 		}
@@ -279,7 +277,7 @@ func (r *WorkspaceRegistry) validatePinned(row sqlite.RunnerWorkspaceRecord) err
 		if pinned == nil && os.IsNotExist(err) {
 			return nil
 		}
-		return ErrWorkspacePathOutsideRoot
+		return normalizeWorkspacePathError(err)
 	}
 	defer current.Close()
 	if pinned == nil {
@@ -291,10 +289,67 @@ func (r *WorkspaceRegistry) validatePinned(row sqlite.RunnerWorkspaceRecord) err
 		r.lineages[row.WorkspaceID] = lineage
 		return nil
 	}
-	if pinned.Root() != row.CanonicalRoot || !sameRoot(pinned.Handle(), current) {
+	if pinned.Root() != row.CanonicalRoot {
+		return ErrWorkspacePathOutsideRoot
+	}
+	same, sameErr := sameRoot(pinned.Handle(), current)
+	if sameErr != nil {
+		return normalizeWorkspacePathError(sameErr)
+	}
+	if !same {
 		return ErrWorkspacePathOutsideRoot
 	}
 	return nil
+}
+
+// registeredWorkspaceOverlaps validates a record before treating it as an
+// active namespace reservation. Invalid unrelated rows are quarantined in
+// place: they are ignored for this decision, never deleted or rewritten.
+// Any capability issued by this registry is checked before path validation.
+func (r *WorkspaceRegistry) registeredWorkspaceOverlaps(row sqlite.RunnerWorkspaceRecord, candidateLineage []os.FileInfo, candidateRoot string) (bool, error) {
+	if pinned := r.workspaces[row.WorkspaceID]; pinned != nil && capabilityOverlap(candidateLineage, r.lineages[row.WorkspaceID]) {
+		return true, nil
+	}
+	if r.workspaces[row.WorkspaceID] == nil && !insideRoot(r.root, row.CanonicalRoot) {
+		return false, nil
+	}
+	if err := r.validatePinned(row); err != nil {
+		if !isQuarantinableWorkspacePathError(err) {
+			return false, err
+		}
+		overlap, pathErr := r.pathsOverlap(row.CanonicalRoot, candidateRoot)
+		if isQuarantinableWorkspacePathError(pathErr) {
+			return false, nil
+		}
+		return overlap, pathErr
+	}
+	if capabilityOverlap(candidateLineage, r.lineages[row.WorkspaceID]) {
+		return true, nil
+	}
+	overlap, err := r.pathsOverlap(row.CanonicalRoot, candidateRoot)
+	if isQuarantinableWorkspacePathError(err) {
+		return false, nil
+	}
+	return overlap, err
+}
+
+func isQuarantinableWorkspacePathError(err error) bool {
+	return errors.Is(err, ErrWorkspacePathOutsideRoot) || errors.Is(err, pathguard.ErrOutsideWorkspace) || errors.Is(err, os.ErrNotExist)
+}
+
+func normalizeWorkspacePathError(err error) error {
+	if isQuarantinableWorkspacePathError(err) {
+		return ErrWorkspacePathOutsideRoot
+	}
+	return err
+}
+
+func workspaceRegistrationPathError(err error, existing bool) error {
+	normalized := normalizeWorkspacePathError(err)
+	if existing && isQuarantinableWorkspacePathError(normalized) {
+		return ErrWorkspaceIDRebound
+	}
+	return normalized
 }
 
 // A caller's namespace is encoded in the path beneath root. Even a symlink
@@ -356,10 +411,19 @@ func capabilityOverlap(a, b []os.FileInfo) bool {
 	return false
 }
 
-func sameRoot(a, b *os.Root) bool {
-	ai, ae := a.Stat(".")
-	bi, be := b.Stat(".")
-	return ae == nil && be == nil && os.SameFile(ai, bi)
+func sameRoot(a, b *os.Root) (bool, error) {
+	if a == nil || b == nil {
+		return false, os.ErrClosed
+	}
+	ai, err := a.Stat(".")
+	if err != nil {
+		return false, err
+	}
+	bi, err := b.Stat(".")
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(ai, bi), nil
 }
 
 func insideRoot(root, path string) bool {
@@ -390,8 +454,11 @@ func (r *WorkspaceRegistry) sameDirectoryAsAncestor(parent, child string) (bool,
 	for current := filepath.Clean(child); current != r.root && insideRoot(r.root, current); current = filepath.Dir(current) {
 		childRoot, err := r.openWorkspace(current)
 		if err == nil {
-			same := sameRoot(parentRoot, childRoot)
+			same, sameErr := sameRoot(parentRoot, childRoot)
 			_ = childRoot.Close()
+			if sameErr != nil {
+				return false, sameErr
+			}
 			if same {
 				return true, nil
 			}

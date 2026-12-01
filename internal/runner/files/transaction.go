@@ -15,7 +15,11 @@ import (
 	"github.com/aicouncil/aicouncil/internal/runner/pathguard"
 )
 
-var ErrBeforeHashMismatch = errors.New("before hash mismatch")
+var (
+	ErrBeforeHashMismatch = errors.New("before hash mismatch")
+	ErrRollbackConflict   = errors.New("workspace changed since transaction write; refusing rollback")
+	ErrDuplicatePatchPath = errors.New("duplicate patch path")
+)
 
 type RollbackError struct{ Cause error }
 
@@ -33,9 +37,12 @@ type Snapshot struct {
 // A target retains exactly the parent capability used for the original read.
 // Rollback never resolves its path through the workspace directory again.
 type target struct {
-	parent  *os.Root
-	name    string
-	applied bool
+	parent      *os.Root
+	name        string
+	applied     bool
+	appliedHash string
+	appliedMode fs.FileMode
+	appliedInfo os.FileInfo
 }
 
 type Transaction struct {
@@ -68,6 +75,7 @@ func (t *Transaction) Apply(ctx context.Context, patches []schema.Patch) ([]Snap
 	t.snapshots = nil
 	t.targets = nil
 	prepared := make([][]byte, 0, len(patches))
+	seenPaths := make(map[string]struct{}, len(patches))
 	ready := false
 	defer func() {
 		if !ready {
@@ -78,12 +86,20 @@ func (t *Transaction) Apply(ctx context.Context, patches []schema.Patch) ([]Snap
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		cleanPath, err := pathguard.Relative(p.Path)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seenPaths[cleanPath]; exists {
+			return nil, ErrDuplicatePatchPath
+		}
+		seenPaths[cleanPath] = struct{}{}
 		parent, name, err := t.guard.OpenWriteParent(p.Path)
 		if err != nil {
 			return nil, err
 		}
 		t.targets = append(t.targets, target{parent: parent, name: name})
-		old, existed, mode, err := readCurrent(parent, name, t.guard.MaxBytes())
+		old, existed, mode, _, err := readCurrent(parent, name, t.guard.MaxBytes())
 		if err != nil {
 			return nil, err
 		}
@@ -102,8 +118,9 @@ func (t *Transaction) Apply(ctx context.Context, patches []schema.Patch) ([]Snap
 	}
 	for i, data := range prepared {
 		err := ctx.Err()
+		var appliedInfo os.FileInfo
 		if err == nil {
-			err = replaceFile(t.targets[i].parent, t.targets[i].name, data, t.snapshots[i].Mode)
+			appliedInfo, err = replaceFile(t.targets[i].parent, t.targets[i].name, data, t.snapshots[i].Mode)
 		}
 		if err != nil {
 			if restoreErr := t.restore(); restoreErr != nil {
@@ -112,26 +129,29 @@ func (t *Transaction) Apply(ctx context.Context, patches []schema.Patch) ([]Snap
 			return nil, err
 		}
 		t.targets[i].applied = true
+		t.targets[i].appliedHash = hashBytes(data)
+		t.targets[i].appliedMode = t.snapshots[i].Mode
+		t.targets[i].appliedInfo = appliedInfo
 	}
 	ready = true
 	return append([]Snapshot(nil), t.snapshots...), nil
 }
 
-func readCurrent(parent *os.Root, name string, maxBytes int64) ([]byte, bool, fs.FileMode, error) {
+func readCurrent(parent *os.Root, name string, maxBytes int64) ([]byte, bool, fs.FileMode, os.FileInfo, error) {
 	file, err := pathguard.OpenFile(parent, name)
 	if os.IsNotExist(err) {
-		return nil, false, 0o600, nil
+		return nil, false, 0o600, nil, nil
 	}
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, nil, err
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, false, 0, err
+		return nil, false, 0, nil, err
 	}
 	data, err := pathguard.ReadBounded(file, maxBytes)
-	return data, true, info.Mode(), err
+	return data, true, info.Mode(), info, err
 }
 
 func (t *Transaction) Restore() error { return t.restore() }
@@ -145,13 +165,29 @@ func (t *Transaction) restore() error {
 		var err error
 		if target.parent == nil {
 			err = os.ErrClosed
-		} else if !s.Existed {
-			err = target.parent.Remove(target.name)
-			if os.IsNotExist(err) {
-				err = nil
-			}
 		} else {
-			err = replaceFile(target.parent, target.name, s.Content, s.Mode)
+			current, existed, mode, info, readErr := readCurrent(target.parent, target.name, t.guard.MaxBytes())
+			err = readErr
+			if err == nil {
+				switch {
+				case !existed && !s.Existed:
+					target.applied = false
+					continue
+				case !existed:
+					err = ErrRollbackConflict
+				case hashBytes(current) != target.appliedHash || mode != target.appliedMode:
+					err = ErrRollbackConflict
+				case target.appliedInfo != nil && !os.SameFile(target.appliedInfo, info):
+					err = ErrRollbackConflict
+				case !s.Existed:
+					err = target.parent.Remove(target.name)
+					if os.IsNotExist(err) {
+						err = nil
+					}
+				default:
+					_, err = replaceFile(target.parent, target.name, s.Content, s.Mode)
+				}
+			}
 		}
 		if err == nil {
 			target.applied = false
@@ -162,13 +198,13 @@ func (t *Transaction) restore() error {
 	return first
 }
 
-func replaceFile(parent *os.Root, name string, data []byte, mode fs.FileMode) error {
+func replaceFile(parent *os.Root, name string, data []byte, mode fs.FileMode) (os.FileInfo, error) {
 	var tmp *os.File
 	var tempName string
 	for attempts := 0; attempts < 10; attempts++ {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
-			return err
+			return nil, err
 		}
 		tempName = ".aicouncil-" + hex.EncodeToString(random[:])
 		var err error
@@ -177,29 +213,43 @@ func replaceFile(parent *os.Root, name string, data []byte, mode fs.FileMode) er
 			break
 		}
 		if !os.IsExist(err) {
-			return err
+			return nil, err
 		}
 	}
 	if tmp == nil {
-		return errors.New("cannot allocate workspace temporary file")
+		return nil, errors.New("cannot allocate workspace temporary file")
 	}
-	defer parent.Remove(tempName)
+	moved := false
+	defer func() {
+		if !moved {
+			_ = parent.Remove(tempName)
+		}
+	}()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	return parent.Rename(tempName, name)
+	if err := parent.Rename(tempName, name); err != nil {
+		return nil, err
+	}
+	moved = true
+	return info, nil
 }
 func hashBytes(data []byte) string { s := sha256.Sum256(data); return hex.EncodeToString(s[:]) }
 func applyUnifiedDiff(original []byte, diff string) ([]byte, error) {

@@ -164,7 +164,7 @@ func (s *Service) RegisterWorkspace(ctx context.Context, req *runnerv1.RegisterW
 		if errors.Is(err, ErrWorkspacePathOutsideRoot) || errors.Is(err, ErrWorkspaceIDRebound) || errors.Is(err, ErrWorkspacePathAlreadyRegistered) {
 			return nil, status.Error(codes.InvalidArgument, "workspace registration rejected")
 		}
-		return nil, status.Error(codes.Internal, "workspace registration failed")
+		return nil, status.Error(codes.Unavailable, "workspace registration temporarily unavailable")
 	}
 	if !s.trustedSingleUser {
 		return &runnerv1.RegisterWorkspaceResponse{Root: root, Dirty: true}, nil
@@ -173,6 +173,11 @@ func (s *Service) RegisterWorkspace(ctx context.Context, req *runnerv1.RegisterW
 	if err != nil {
 		return nil, err
 	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
 	stateRoot, isGit, dirty := workspaceState(ctx, runtime.guard)
 	resp := &runnerv1.RegisterWorkspaceResponse{Root: stateRoot, IsGit: isGit, Dirty: dirty}
 	resp.DetectedStacks = detectedStacks(runtime.guard)
@@ -192,6 +197,11 @@ func (s *Service) DescribeWorkspace(ctx context.Context, req *runnerv1.DescribeW
 	if !s.trustedSingleUser {
 		return &runnerv1.DescribeWorkspaceResponse{Root: runtime.root, Dirty: true}, nil
 	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
 	root, isGit, dirty := workspaceState(ctx, runtime.guard)
 	resp := &runnerv1.DescribeWorkspaceResponse{Root: root, IsGit: isGit, Dirty: dirty}
 	resp.DetectedStacks = detectedStacks(runtime.guard)
@@ -224,6 +234,11 @@ func (s *Service) ReadWorkspaceContext(ctx context.Context, req *runnerv1.ReadWo
 	if err != nil {
 		return nil, err
 	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
 	snapshot, err := runtime.collector.CollectRoot(ctx, runtime.guard.Handle())
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -259,7 +274,10 @@ func (s *Service) runtimeForWorkspace(id string) (*workspaceRuntime, error) {
 		if errors.Is(err, ErrWorkspaceNotRegistered) {
 			return nil, status.Error(codes.NotFound, "workspace not registered")
 		}
-		return nil, status.Error(codes.PermissionDenied, "workspace path is no longer safe")
+		if errors.Is(err, ErrWorkspacePathOutsideRoot) || errors.Is(err, ErrWorkspacePathAlreadyRegistered) {
+			return nil, status.Error(codes.PermissionDenied, "workspace path is no longer safe")
+		}
+		return nil, status.Error(codes.Unavailable, "workspace registry or filesystem is temporarily unavailable")
 	}
 	return &workspaceRuntime{root: guard.Root(), guard: guard, executor: command.NewExecutor(guard), collector: s.collector, newTransaction: func() transaction { return s.newTransaction(guard) }}, nil
 }
@@ -331,6 +349,11 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 	if err != nil {
 		return nil, err
 	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
 	saved, release, err := s.idem.Claim(req.RequestId, req.ApprovalHash, req.Nonce)
 	if err != nil {
 		return nil, executionStoreError(err)
@@ -398,5 +421,16 @@ func executionStoreError(err error) error {
 		return status.Error(codes.PermissionDenied, "approval nonce already used")
 	default:
 		return status.Error(codes.Internal, "execution state could not be persisted or read")
+	}
+}
+
+func workspaceLockStatus(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, "workspace operation canceled while waiting for its execution fence")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "workspace execution fence deadline exceeded")
+	default:
+		return status.Error(codes.Unavailable, "workspace execution fence is unavailable")
 	}
 }

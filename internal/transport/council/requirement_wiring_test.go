@@ -201,7 +201,6 @@ func TestGroupProviderAdapterRejectsUnsupportedSettingsBeforeHTTP(t *testing.T) 
 	}{
 		{"magpie schema", "magpie", `{}`, "json_schema", true},
 		{"magpie tokens", "magpie", `{"max_output_tokens":321}`, "max_output_tokens", false},
-		{"magpie reasoning", "magpie", `{"reasoning_effort":"high"}`, "reasoning_effort", false},
 		{"deepseek schema", "deepseek", `{}`, "json_schema", true},
 		{"anthropic schema", "anthropic", `{}`, "json_schema", true},
 	} {
@@ -223,6 +222,44 @@ func TestGroupProviderAdapterRejectsUnsupportedSettingsBeforeHTTP(t *testing.T) 
 			require.Zero(t, requests)
 		})
 	}
+}
+
+func TestGroupProviderAdapterAllowsDocumentedMagpieReasoningEffort(t *testing.T) {
+	adapter, _ := newWiringAdapter(t, "magpie", []byte(`{"reasoning_effort":"high"}`))
+	previous := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: wiringRoundTripper(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodPost, req.Method)
+		require.Equal(t, "/v1/responses", req.URL.Path)
+		require.Equal(t, "Bearer sk-test", req.Header.Get("Authorization"))
+		var payload struct {
+			Model string `json:"model"`
+			Input []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"input"`
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		require.NoError(t, json.NewDecoder(req.Body).Decode(&payload))
+		require.Equal(t, "gpt-test", payload.Model)
+		require.Equal(t, "high", payload.Reasoning.Effort)
+		require.Len(t, payload.Input, 1)
+		require.Equal(t, "question", payload.Input[0].Content)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"id":"resp_magpie_wire","output":[{"content":[{"text":"answer"}]}]}`))),
+			Request:    req,
+		}, nil
+	})}
+	t.Cleanup(func() { http.DefaultClient = previous })
+
+	result, err := adapter.Generate(context.Background(), group.InvokeRequest{
+		OwnerID: "owner", AIModelID: "model-1", Messages: []group.InvokeMessage{{Role: "user", Content: "question"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "answer", result.Content)
 }
 
 func TestModelProviderRequestValidatesStoredDefaults(t *testing.T) {

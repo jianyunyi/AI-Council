@@ -75,6 +75,53 @@ func TestWorkspaceRegistryRejectsUnsafePaths(t *testing.T) {
 	}
 }
 
+func TestWorkspaceRegistryQuarantinesCorruptUnrelatedRecordsWithoutDeleting(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	healthy := filepath.Join(root, "healthy")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(healthy, 0o700))
+	require.NoError(t, os.Mkdir(outside, 0o700))
+	blocked := filepath.Join(root, "not-a-directory")
+	require.NoError(t, os.WriteFile(blocked, []byte("ordinary file"), 0o600))
+	link := filepath.Join(root, "unsafe-link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	db, err := sqlite.Open(filepath.Join(base, "runner.db"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	registry, err := NewWorkspaceRegistry(root, db)
+	require.NoError(t, err)
+	defer registry.Close()
+	now := time.Now().UTC()
+	corrupt := []sqlite.RunnerWorkspaceRecord{
+		{WorkspaceID: "outside-row", CanonicalRoot: outside, CreatedAt: now},
+		{WorkspaceID: "symlink-row", CanonicalRoot: link, CreatedAt: now},
+		{WorkspaceID: "missing-row", CanonicalRoot: filepath.Join(root, "missing"), CreatedAt: now},
+		{WorkspaceID: "not-directory-row", CanonicalRoot: filepath.Join(blocked, "child"), CreatedAt: now},
+	}
+	for _, row := range corrupt {
+		require.NoError(t, db.Create(&row).Error)
+	}
+	registered, err := registry.Register("healthy-row", "healthy")
+	require.NoError(t, err)
+	require.Equal(t, healthy, registered)
+	resolved, err := registry.Resolve("healthy-row")
+	require.NoError(t, err)
+	require.Equal(t, healthy, resolved)
+	var preserved []sqlite.RunnerWorkspaceRecord
+	require.NoError(t, db.Order("workspace_id").Find(&preserved).Error)
+	require.Len(t, preserved, len(corrupt)+1)
+	for _, row := range corrupt {
+		var got sqlite.RunnerWorkspaceRecord
+		require.NoError(t, db.First(&got, "workspace_id = ?", row.WorkspaceID).Error)
+		require.Equal(t, row.CanonicalRoot, got.CanonicalRoot, "quarantine must not delete or rewrite user registry data")
+	}
+}
+
 func TestWorkspaceRegistryRejectsSymlinkNamespaceComponents(t *testing.T) {
 	base := t.TempDir()
 	db, err := sqlite.Open(filepath.Join(base, "runner.db"))
@@ -242,6 +289,26 @@ func TestSameDirectoryAsAncestorReturnsInspectionErrors(t *testing.T) {
 	overlap, err := registry.sameDirectoryAsAncestor("invalid\x00path", t.TempDir())
 	require.Error(t, err)
 	require.False(t, overlap)
+}
+
+func TestSameRootPropagatesStatErrors(t *testing.T) {
+	first, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer first.Close()
+	second, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+
+	same, err := sameRoot(first, second)
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.False(t, same)
+}
+
+func TestWorkspaceRegistrationOnlyMapsUnsafePathsToRebound(t *testing.T) {
+	require.ErrorIs(t, workspaceRegistrationPathError(ErrWorkspacePathOutsideRoot, true), ErrWorkspaceIDRebound)
+	require.ErrorIs(t, workspaceRegistrationPathError(os.ErrNotExist, true), ErrWorkspaceIDRebound)
+	require.ErrorIs(t, workspaceRegistrationPathError(os.ErrPermission, true), os.ErrPermission)
+	require.ErrorIs(t, workspaceRegistrationPathError(os.ErrPermission, false), os.ErrPermission)
 }
 
 func TestWorkspaceRegistryResolveRejectsCaseInsensitiveAliasOverlaps(t *testing.T) {

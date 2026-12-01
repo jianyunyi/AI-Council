@@ -118,6 +118,9 @@ func OpenDirectory(root *os.Root, relative string) (*os.Root, error) {
 		child, err := current.OpenRoot(component)
 		if err != nil {
 			_ = current.Close()
+			if isRootEscapeError(err) || isRootNotDirectoryError(err) {
+				return nil, ErrOutsideWorkspace
+			}
 			return nil, err
 		}
 		info, err := current.Lstat(component)

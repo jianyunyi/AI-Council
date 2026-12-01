@@ -55,7 +55,7 @@ func modelProviderRequest(ctx context.Context, view *aimodel.View, providerName 
 	}
 	if effort, ok := view.DefaultParams["reasoning_effort"]; ok {
 		value := effort.(string)
-		if providerName != "openai" {
+		if providerName != "openai" && providerName != "magpie" {
 			return ctx, func() {}, provider.Request{}, &provider.UnsupportedCapabilityError{Provider: providerName, Capability: "reasoning_effort"}
 		}
 		result.ReasoningEffort = value

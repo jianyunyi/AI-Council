@@ -129,7 +129,7 @@ func TestRegistryRefusesAliasOfMovedIssuedWorkspace(t *testing.T) {
 	require.NoError(t, os.Rename(filepath.Join(root, "one"), filepath.Join(root, "two")))
 	require.NoError(t, os.Mkdir(filepath.Join(root, "one"), 0o700))
 	_, err = r.Register("two", "two")
-	require.ErrorIs(t, err, ErrWorkspacePathOutsideRoot)
+	require.ErrorIs(t, err, ErrWorkspacePathAlreadyRegistered)
 }
 
 func TestWorkspaceMetadataDoesNotFollowExternalSymlink(t *testing.T) {
@@ -178,7 +178,9 @@ func TestCapturedWorkspaceLineageRejectsAliasAfterPathnamesChangeBack(t *testing
 			current, err := r.openWorkspace(candidatePath)
 			require.NoError(t, err)
 			defer current.Close()
-			require.False(t, sameRoot(captured, current), "the candidate pathname now names a replacement")
+			same, err := sameRoot(captured, current)
+			require.NoError(t, err)
+			require.False(t, same, "the candidate pathname now names a replacement")
 			overlap, err := r.pathsOverlap(pinned.Root(), candidatePath)
 			require.NoError(t, err)
 			require.False(t, overlap, "later pathname observations alone would miss the captured alias")
