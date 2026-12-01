@@ -36,7 +36,8 @@ const council=spawn(binary,[
  '--listen=127.0.0.1:18081',`--db=${dbPath}`,'--rbac=true','--rbac-bootstrap-subject=admin',
 ],{
  cwd:repoDir,
- env:{...process.env,AUTH_COOKIE_SECURE:'false',COUNCIL_BOOTSTRAP_PASSWORD:'e2e-admin-password'},
+ // TEST ONLY dummy PROVIDER_KEY_ENCRYPTION_KEY: council-server refuses to start without one (P10.3); e2e stores no real provider credentials.
+ env:{...process.env,AUTH_COOKIE_SECURE:'false',COUNCIL_BOOTSTRAP_PASSWORD:'e2e-admin-password',PROVIDER_KEY_ENCRYPTION_KEY:'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'},
  stdio:'inherit',
 })
 children.push(council)
