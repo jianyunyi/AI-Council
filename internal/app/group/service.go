@@ -57,6 +57,9 @@ type Service struct {
 	now                func() time.Time
 	jobLeaseRenewEvery time.Duration
 	locks              sync.Map // groupID -> *sync.Mutex
+	// beforeProposalEventsPublish is a test seam invoked after proposal
+	// events commit but before they are broadcast, while the group lock is held.
+	beforeProposalEventsPublish func()
 
 	// P8 ports; all nil until EnablePushdown (P7 behavior otherwise).
 	redTeamSeats RedTeamSeatSource

@@ -19,6 +19,11 @@ var standardPermissions = []string{
 	"admin:users", "admin:roles", "admin:permissions", "admin:*",
 }
 
+// SelfServiceMemberRole is reserved for public email/OAuth registration. It is
+// separate from operator-managed roles such as "member" and must remain least
+// privilege; service APIs reject permission mutation for this role.
+const SelfServiceMemberRole = "self_service_member"
+
 // SeedPermissions maintains the permission catalog without changing any grants.
 // Looking up names separately from creation attributes preserves existing IDs.
 func (s *Service) SeedPermissions(ctx context.Context) error {
@@ -44,6 +49,9 @@ func seedPermissions(tx *gorm.DB) ([]sqlite.PermissionRecord, error) {
 // grantBootstrapPermissions is used only by an explicit administrator bootstrap.
 // Additive links preserve any custom permissions or roles already assigned.
 func grantBootstrapPermissions(tx *gorm.DB, userID, roleName string) error {
+	if roleName == SelfServiceMemberRole {
+		return ErrReservedRole
+	}
 	var role sqlite.RoleRecord
 	if err := tx.Where("name = ?", roleName).
 		Attrs(sqlite.RoleRecord{ID: roleName, Name: roleName}).FirstOrCreate(&role).Error; err != nil {

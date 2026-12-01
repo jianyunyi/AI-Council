@@ -9,6 +9,7 @@ import (
 // ProfileInfo is the masked view of a provider profile. It never carries keys.
 type ProfileInfo struct {
 	ID           string
+	OwnerUserID  string
 	Name         string
 	ProviderType string // "openai" | "anthropic" | "deepseek" | "magpie"
 	Enabled      bool
@@ -77,6 +78,7 @@ var (
 	errProfileMissing = newErr(http.StatusUnprocessableEntity, "profile_not_found", "provider profile not found")
 	errProfileOff     = newErr(http.StatusUnprocessableEntity, "profile_disabled", "provider profile is disabled")
 	errProfileNoKey   = newErr(http.StatusUnprocessableEntity, "profile_key_missing", "provider profile has no API key")
+	errProfileOwner   = newErr(http.StatusUnprocessableEntity, "profile_owner_mismatch", "provider profile owner must match the AI model owner")
 	errModelNotOffer  = newErr(http.StatusUnprocessableEntity, "model_not_offered", "model is not offered by this provider profile")
 	errConflict       = newErr(http.StatusConflict, "conflict", "handle or (profile, model) already enabled")
 	errNotFound       = newErr(http.StatusNotFound, "not_found", "ai model not found")

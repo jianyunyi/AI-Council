@@ -37,6 +37,7 @@ func (p profileLookupAdapter) GetProfile(ctx context.Context, id string, scope a
 	}
 	return aimodel.ProfileInfo{
 		ID:           rec.ID,
+		OwnerUserID:  rec.OwnerUserID,
 		Name:         rec.Provider + " · " + rec.Model,
 		ProviderType: rec.Provider,
 		Enabled:      true,

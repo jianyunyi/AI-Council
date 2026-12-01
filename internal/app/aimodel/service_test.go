@@ -357,18 +357,19 @@ func TestServiceOwnershipBoundaries(t *testing.T) {
 	}
 }
 
-func TestCreateGlobalAdminCanBindForeignProfile(t *testing.T) {
-	svc, _, _, _ := newTestService(t)
+func TestCreateGlobalAdminRejectsForeignProfile(t *testing.T) {
+	svc, _, ws, _ := newTestService(t)
 	svc.profiles = ownedProfiles{
 		owners: map[string]string{"pp_bob": "bob"},
-		infos:  map[string]ProfileInfo{"pp_bob": {ID: "pp_bob", Name: "Bob provider", Enabled: true, HasKey: true}},
+		infos:  map[string]ProfileInfo{"pp_bob": {ID: "pp_bob", OwnerUserID: "bob", Name: "Bob provider", Enabled: true, HasKey: true}},
 	}
 	svc.models = nil
-	v, err := svc.CreateGlobalAdmin(context.Background(), "admin", CreateInput{ProviderProfileID: "pp_bob", Model: "model", Handle: "admin-enabled"})
-	if err != nil || v.ProviderName != "Bob provider" {
-		t.Fatalf("explicit global administrator create: %+v %v", v, err)
+	_, err := svc.CreateGlobalAdmin(context.Background(), "admin", CreateInput{ProviderProfileID: "pp_bob", Model: "model", Handle: "admin-enabled"})
+	var serviceErr *Error
+	if !errors.As(err, &serviceErr) || serviceErr.Code != "profile_owner_mismatch" {
+		t.Fatalf("cross-owner model creation error = %v, want profile_owner_mismatch", err)
 	}
-	if _, err := svc.Get(context.Background(), v.ID, OwnerScope("bob")); err == nil {
-		t.Fatal("enabling actor, rather than provider owner, owns the model")
+	if ws.n != 0 {
+		t.Fatal("cross-owner profile must be rejected before creating a model workspace")
 	}
 }

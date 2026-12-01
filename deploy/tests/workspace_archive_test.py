@@ -527,6 +527,18 @@ class WorkspaceArchiveTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"WORKSPACE_DIRECTORY": ""}):
             self.assertEqual(wa.read_env_workspace(env), "../workspaces")
 
+    def test_relative_workspace_directory_resolves_from_selected_compose_file(self):
+        compose_dir = self.root / "custom-compose"
+        workspace = compose_dir / "relative-workspace"
+        compose_dir.mkdir()
+        workspace.mkdir()
+        compose = compose_dir / "compose.yml"
+        compose.write_text("services: {}\n", encoding="utf-8")
+        env = compose_dir / ".env"
+        env.write_text("WORKSPACE_DIRECTORY=./relative-workspace\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(wa.workspace_path(None, env, compose), workspace)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

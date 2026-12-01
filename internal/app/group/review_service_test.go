@@ -153,6 +153,63 @@ func (e *p7Env) drainWithRetries(t *testing.T) {
 	e.drain(t)
 }
 
+func TestReviewTransientModelLookupErrorIsRetried(t *testing.T) {
+	ctx := context.Background()
+	e := newP7Env(t)
+	g := e.mkGroup(t, nil)
+	req := e.propose(t, g.ID)
+	reviewer := memberID(t, g, "gpt-y")
+	if _, err := e.svc.StartReview(ctx, alice, g.ID, req.ID, StartReviewInput{ReviewerMemberIDs: []string{reviewer}}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.svc.claimNext(ctx, "wlookup")
+	if err != nil || job == nil {
+		t.Fatalf("claim review job = %v, %v", job, err)
+	}
+	transientErr := errors.New("temporary model directory failure")
+	e.svc.models = failingAIModelDirectory{err: transientErr}
+	if err := e.svc.runJob(ctx, "wlookup", job); !errors.Is(err, transientErr) {
+		t.Fatalf("transient model lookup error = %v, want original error", err)
+	}
+	decision, err := e.revs.GetDecision(ctx, job.TargetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Status != DecisionRunning {
+		t.Fatalf("transient lookup finalized reviewer decision: %s", decision.Status)
+	}
+	stored, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != "running" {
+		t.Fatalf("job state after transient lookup = %s, want running until lease recovery", stored.State)
+	}
+
+	e.svc.models = fakeModels{
+		"aim_1": {ID: "aim_1", Handle: "claude-x", Model: "claude-x-1", Status: "active"},
+		"aim_2": {ID: "aim_2", Handle: "gpt-y", Model: "gpt-y-1", Status: "active"},
+	}
+	*e.clock = e.clock.Add(jobLeaseDuration + time.Second)
+	if err := e.svc.requeueExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := e.svc.claimNext(ctx, "wlookup-retry")
+	if err != nil || retry == nil {
+		t.Fatalf("claim retry = %v, %v", retry, err)
+	}
+	if err := e.svc.runJob(ctx, "wlookup-retry", retry); err != nil {
+		t.Fatal(err)
+	}
+	decision, err = e.revs.GetDecision(ctx, job.TargetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Status != DecisionDecided {
+		t.Fatalf("decision after retry = %s, want decided", decision.Status)
+	}
+}
+
 // propose dispatches to @claude-x and drains to a finished proposal.
 func (e *p7Env) propose(t *testing.T, gid string) RequirementView {
 	t.Helper()

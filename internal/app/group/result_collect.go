@@ -520,7 +520,7 @@ func (s *Service) rsCommit(ctx context.Context, req *sqlite.GroupRequirementReco
 	if job == nil || (workerID == "" && !failedFinalizer) {
 		return errors.New("result: missing job token")
 	}
-	hash := resultHash(sub, summary, report, arts)
+	var hash string
 	repB, _ := json.Marshal(report)
 	authors, _, err := s.authorMap(ctx, req.GroupID)
 	if err != nil {
@@ -535,6 +535,14 @@ func (s *Service) rsCommit(ctx context.Context, req *sqlite.GroupRequirementReco
 		} else if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
 			return nil, err
 		}
+		manifest, err := sqlite.NewResultRepo(tx.DB()).ListArtifactsForSubmission(ctx, sub.ID)
+		if err != nil {
+			return nil, err
+		}
+		// Hash the manifest read inside the same write transaction as the
+		// submitted transition. Artifact writers are status-guarded, so the
+		// manifest cannot change after this transaction wins the CAS.
+		hash = resultHash(sub, summary, report, manifest)
 		msgSeq, evSeq, err := tx.NextSeqs(ctx, req.GroupID, true, at) // ONE paired allocation
 		if err != nil {
 			return nil, err

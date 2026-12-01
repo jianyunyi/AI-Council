@@ -305,6 +305,31 @@ func (r *RequirementRepo) MarkFailedJobFinalized(ctx context.Context, id string,
 	return ErrJobLeaseLost
 }
 
+// BeginFailedJobFinalization claims the crash-recovery finalizer token inside
+// the caller's transaction. The caller must commit its domain writes in that
+// same transaction; a crash rolls both the claim and those writes back.
+func (r *RequirementRepo) BeginFailedJobFinalization(ctx context.Context, id string, epoch int64, now time.Time) (bool, error) {
+	res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_epoch = ? AND finalized_at IS NULL", id, "failed", epoch).
+		Updates(map[string]any{"finalized_at": now, "updated_at": now})
+	if res.Error != nil {
+		return false, fmt.Errorf("begin failed job finalization: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return true, nil
+	}
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_epoch = ? AND finalized_at IS NOT NULL", id, "failed", epoch).
+		Count(&count).Error; err != nil {
+		return false, fmt.Errorf("verify failed job finalization claim: %w", err)
+	}
+	if count == 1 {
+		return false, nil
+	}
+	return false, ErrJobLeaseLost
+}
+
 // RenewJobLease extends only the currently held, unexpired fencing token.
 func (r *RequirementRepo) RenewJobLease(ctx context.Context, id, owner string, epoch int64, now, leaseUntil time.Time) error {
 	if !leaseUntil.After(now) {

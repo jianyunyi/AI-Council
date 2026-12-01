@@ -232,10 +232,11 @@ func TestAIModelProfileAdaptersRequireOwnership(t *testing.T) {
 		require.Equal(t, []string{"gpt-4o"}, models)
 	}
 
-	// An explicit global administrator keeps the historical cross-owner
-	// enable path, whereas nil identity has only the empty legacy owner.
+	// Global administration may inspect foreign profiles, but cannot bind one
+	// to an admin-owned model without an explicit sharing/ownership contract.
 	admin := &rbac.Identity{UserID: "root", Permissions: []string{"admin:*", "ai_model:manage"}}
 	code, raw := callAIModel(t, api.createAIModel, http.MethodPost, "/api/v1/ai-models",
 		`{"provider_profile_id":"`+profile.ID+`","model":"gpt-4o","handle":"admin-enabled"}`, admin, nil)
-	require.Equal(t, http.StatusCreated, code, string(raw))
+	require.Equal(t, http.StatusUnprocessableEntity, code, string(raw))
+	require.Contains(t, string(raw), "profile_owner_mismatch")
 }

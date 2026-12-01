@@ -209,12 +209,13 @@ python3 -B deploy/workspace_archive.py restore --archive /srv/backups/aicouncil-
 
 With no explicit workspace path, the backup reads `WORKSPACE_DIRECTORY` from
 the process environment first, then `deploy/.env`, with `../workspaces` as the
-Compose default. Relative values from this configuration are resolved from
-`deploy/`, matching the Compose file. Simple quoted literals and inline comments
-are supported; interpolated/escaped Compose values require an explicit
-`-WorkspaceDirectory` (CLI: `--workspace-directory`) containing the actual
-resolved host path. Explicit relative paths use the current working directory.
-Verify that this selects the same directory as the running Compose deployment.
+Compose default. Relative values from this configuration are resolved from the
+directory of the selected Compose file (including a custom `--compose-file`).
+Simple quoted literals and inline comments are supported; interpolated/escaped
+Compose values require an explicit `-WorkspaceDirectory` (CLI:
+`--workspace-directory`) containing the actual resolved host path. Explicit
+relative paths use the current working directory. Verify that this selects the
+same directory as the running Compose deployment.
 
 The optional `-Output` / `--output` is a `.zip` **file name inside** the backup
 directory, never an alternate path. That directory must be outside the workspace.

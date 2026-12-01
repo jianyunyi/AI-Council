@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -877,5 +878,65 @@ func TestResultCopyUpRetriesAndRepairsErrorManifest(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("manifest rows for art-report = %d, want exactly one", count)
+	}
+}
+
+func TestSubmittedResultManifestIsImmutableAndHashBound(t *testing.T) {
+	ctx := context.Background()
+	e := newP9Env(t)
+	g := e.mkGroup(t)
+	rid := e.dispatchReq(t, g, "@claude-x immutable result")
+	taskID := e.execToFinish(t, g, rid, "SUCCEEDED")
+	e.seedArtifacts(taskID)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		e.drain(t)
+		req, err := e.reqs.GetRequirement(ctx, rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.State == ReqResultSubmitted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("requirement stuck in %s", req.State)
+		}
+		*e.clock = e.clock.Add(2 * time.Minute)
+	}
+	sub, err := e.svc.results().LatestSubmission(ctx, rid)
+	if err != nil || sub == nil || sub.Status != SubSubmitted {
+		t.Fatalf("submission = %+v, err = %v", sub, err)
+	}
+	artifacts, err := e.svc.results().ListArtifactsForSubmission(ctx, sub.ID)
+	if err != nil || len(artifacts) == 0 {
+		t.Fatalf("artifacts = %d, err = %v", len(artifacts), err)
+	}
+	var report []AcceptanceReportItem
+	if err := json.Unmarshal(sub.AcceptanceReport, &report); err != nil {
+		t.Fatal(err)
+	}
+	if want := resultHash(sub, sub.SummaryMD, report, artifacts); sub.ResultHash != want {
+		t.Fatalf("stored result hash %s does not bind persisted manifest %s", sub.ResultHash, want)
+	}
+
+	late := &store.GroupArtifactRecord{ID: "late-artifact", GroupID: g.ID, RequirementID: rid,
+		SubmissionID: sub.ID, SourceArtifactID: "late-source", Cycle: sub.Cycle, Name: "late.txt",
+		Kind: "text", Status: "copied", SHA256: strings.Repeat("a", 64), CreatedAt: *e.clock}
+	if err := store.NewResultRepo(e.db).CreateArtifact(ctx, late); !errors.Is(err, store.ErrSubmissionNotOpen) {
+		t.Fatalf("late artifact insert error = %v, want immutable submission error", err)
+	}
+	if err := store.NewResultRepo(e.db).UpdateArtifact(ctx, artifacts[0].ID, map[string]any{"name": "tampered.txt"}); !errors.Is(err, store.ErrSubmissionNotOpen) {
+		t.Fatalf("late artifact update error = %v, want immutable submission error", err)
+	}
+	after, err := e.svc.results().ListArtifactsForSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(artifacts) || after[0].Name != artifacts[0].Name {
+		t.Fatalf("submitted artifact manifest changed: before=%+v after=%+v", artifacts, after)
+	}
+	current, err := e.svc.results().GetSubmission(ctx, sub.ID)
+	if err != nil || current.ResultHash != sub.ResultHash {
+		t.Fatalf("submission hash changed: current=%+v err=%v", current, err)
 	}
 }

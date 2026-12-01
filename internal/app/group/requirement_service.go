@@ -103,7 +103,7 @@ func (s *Service) createRequirementTx(ctx context.Context, tx *sqlite.GroupRepo,
 		RequestedByUserID: author.UserID, RequestedByMemberID: author.ID,
 		AssigneeMemberID: spec.MemberID, AssigneeAIModelID: spec.AIModelID, AssigneeHandle: spec.Handle,
 		Title: title, BodyMD: body, State: ReqDispatched, Version: 1,
-		Cycle: 1, CycleStartAttempt: 1,
+		Cycle: 1, CycleStartAttempt: 1, WorkflowGeneration: 1,
 		CreatedAt: at, UpdatedAt: at, StateChangedAt: at,
 	}
 	if err := txReq.CreateRequirement(ctx, rec); err != nil {
@@ -112,7 +112,8 @@ func (s *Service) createRequirementTx(ctx context.Context, tx *sqlite.GroupRepo,
 	job := &sqlite.GroupJobRecord{
 		ID: newID("job_"), GroupID: g.ID, RequirementID: reqID, Kind: JobKindPropose,
 		State: "queued", SerialKey: g.ID + ":" + spec.MemberID, MaxAttempts: 3,
-		AvailableAt: at, CreatedAt: at, UpdatedAt: at,
+		WorkflowGeneration: rec.WorkflowGeneration,
+		AvailableAt:        at, CreatedAt: at, UpdatedAt: at,
 	}
 	if err := txReq.EnqueueJob(ctx, job); err != nil {
 		return "", Event{}, err
@@ -161,25 +162,43 @@ func (s *Service) requirementView(ctx context.Context, rec *sqlite.GroupRequirem
 		StateChangedAt: rec.StateChangedAt, ProposedAt: rec.ProposedAt, TerminalAt: rec.TerminalAt,
 	}
 	if len(rec.AcceptanceJSON) > 0 {
-		_ = json.Unmarshal(rec.AcceptanceJSON, &v.Acceptance)
-	}
-	if rec.CurrentProposalID != "" {
-		if p, err := s.reqRepo.GetProposal(ctx, rec.CurrentProposalID); err == nil {
-			pv := &ProposalView{ID: p.ID, Attempt: p.Attempt, Summary: p.Summary, CreatedAt: p.CreatedAt}
-			_ = json.Unmarshal(p.PlanJSON, &pv.Plan)
-			v.Proposal = pv
+		if err := json.Unmarshal(rec.AcceptanceJSON, &v.Acceptance); err != nil {
+			return v, err
 		}
 	}
-	if job, err := s.reqRepo.GetJobForRequirement(ctx, rec.ID); err == nil {
+	if rec.CurrentProposalID != "" {
+		p, err := s.reqRepo.GetProposal(ctx, rec.CurrentProposalID)
+		if err != nil {
+			return v, err
+		}
+		pv := &ProposalView{ID: p.ID, Attempt: p.Attempt, Summary: p.Summary, CreatedAt: p.CreatedAt}
+		if err := json.Unmarshal(p.PlanJSON, &pv.Plan); err != nil {
+			return v, err
+		}
+		v.Proposal = pv
+	}
+	job, err := s.reqRepo.GetJobForRequirement(ctx, rec.ID)
+	if err != nil && !errors.Is(err, sqlite.ErrRequirementNotFound) {
+		return v, err
+	}
+	if err == nil {
 		v.Job = &JobView{State: job.State, Attempts: job.Attempts}
 	}
 	if s.pushdownEnabled() {
 		if v.Proposal != nil {
-			if c, err := s.pd().LatestCheck(ctx, rec.ID, v.Proposal.Attempt); err == nil && c != nil {
+			c, err := s.pd().LatestCheck(ctx, rec.ID, v.Proposal.Attempt)
+			if err != nil {
+				return v, err
+			}
+			if c != nil {
 				v.RedTeam = redTeamView(c)
 			}
 		}
-		if rec2, err := s.pd().LatestPushdown(ctx, rec.ID); err == nil && rec2 != nil {
+		rec2, err := s.pd().LatestPushdown(ctx, rec.ID)
+		if err != nil {
+			return v, err
+		}
+		if rec2 != nil {
 			v.Pushdown = pushdownView(rec2)
 		}
 	}
@@ -191,15 +210,23 @@ func (s *Service) requirementView(ctx context.Context, rec *sqlite.GroupRequirem
 	v.RevisionSource = rec.RevisionSource
 	v.CompletionOutcome = rec.CompletionOutcome
 	policy := DefaultPolicy()
-	if g, err := s.repo.GetGroup(ctx, rec.GroupID); err == nil {
-		policy = decodePolicy(g.Policy)
+	g, err := s.repo.GetGroup(ctx, rec.GroupID)
+	if err != nil {
+		return v, err
 	}
+	policy = decodePolicy(g.Policy)
 	v.MaxCycles = maxCycles(policy)
 	if s.resultsEnabled() {
-		if sub, err := s.results().LatestSubmission(ctx, rec.ID); err == nil && sub != nil {
-			if sv, err := s.submissionView(ctx, sub); err == nil {
-				v.Result = sv
+		sub, err := s.results().LatestSubmission(ctx, rec.ID)
+		if err != nil {
+			return v, err
+		}
+		if sub != nil {
+			sv, err := s.submissionView(ctx, sub)
+			if err != nil {
+				return v, err
 			}
+			v.Result = sv
 		}
 	}
 	return v, nil
@@ -325,7 +352,8 @@ func (s *Service) RetryRequirement(ctx context.Context, a Actor, gid, rid string
 			[]string{ReqProposalFailed, ReqFailed}, rec.Version, map[string]any{
 				"state": ReqDispatched, "failure_code": "", "failure_detail": "",
 				"current_proposal_id": "", "terminal_at": nil,
-				"state_changed_at": now, "updated_at": now,
+				"workflow_generation": rec.WorkflowGeneration + 1,
+				"state_changed_at":    now, "updated_at": now,
 			})
 		if err != nil {
 			return nil, err
@@ -336,7 +364,8 @@ func (s *Service) RetryRequirement(ctx context.Context, a Actor, gid, rid string
 		job := &sqlite.GroupJobRecord{
 			ID: newID("job_"), GroupID: gid, RequirementID: rid, Kind: JobKindPropose,
 			State: "queued", SerialKey: gid + ":" + rec.AssigneeMemberID, MaxAttempts: 3,
-			AvailableAt: now, CreatedAt: now, UpdatedAt: now,
+			WorkflowGeneration: rec.WorkflowGeneration + 1,
+			AvailableAt:        now, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := txReq.EnqueueJob(ctx, job); err != nil {
 			return nil, err

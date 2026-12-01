@@ -134,6 +134,9 @@ func (s *Service) create(ctx context.Context, actorID string, in CreateInput, sc
 	if err != nil {
 		return nil, err
 	}
+	if scope.IsGlobalAdmin() && prof.OwnerUserID != actorID {
+		return nil, errProfileOwner
+	}
 	if !prof.Enabled {
 		return nil, errProfileOff
 	}

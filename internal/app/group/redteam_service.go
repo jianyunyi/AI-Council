@@ -162,21 +162,17 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 	}
 	excluded, err := s.rtExclusions(ctx, req, check.ReviewRoundID)
 	if err != nil {
-		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, "seat_lookup: "+err.Error(), workerID, job, nil); ferr != nil {
-			return ferr
+		if !errors.Is(err, ErrDirectoryNotFound) {
+			return err
 		}
-		return nil
+		return s.rtFinish(ctx, check, req, RTError, "", nil, nil, "seat_lookup: "+err.Error(), workerID, job, nil)
 	}
 	slots, err := s.redTeamSeats.RedTeamSeats(ctx, req.GroupID)
-	if err != nil || len(slots) == 0 {
-		msg := "no red_team seat configured"
-		if err != nil {
-			msg = err.Error()
-		}
-		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, msg, workerID, job, nil); ferr != nil {
-			return ferr
-		}
-		return nil
+	if err != nil {
+		return err
+	}
+	if len(slots) == 0 {
+		return s.rtFinish(ctx, check, req, RTError, "", nil, nil, "no red_team seat configured", workerID, job, nil)
 	}
 	seats, independence := selectRedTeamSeats(slots, excluded)
 	var acceptance []string
@@ -248,9 +244,11 @@ func (s *Service) rtExclusions(ctx context.Context, req *sqlite.GroupRequirement
 		if d.ReviewerType != MemberAI || d.ReviewerAIModel == "" {
 			continue
 		}
-		if info, err := s.groupAIModel(ctx, req.GroupID, d.ReviewerAIModel); err == nil {
-			ex[info.ProviderProfileID+"|"+info.Model] = true
+		info, err := s.groupAIModel(ctx, req.GroupID, d.ReviewerAIModel)
+		if err != nil {
+			return nil, err
 		}
+		ex[info.ProviderProfileID+"|"+info.Model] = true
 	}
 	return ex, nil
 }
@@ -521,10 +519,13 @@ func (s *Service) expireRedTeamJob(ctx context.Context, job *sqlite.GroupJobReco
 }
 
 // redTeamFeedback renders a flagged check for the next revision prompt.
-func (s *Service) redTeamFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord, attempt int) string {
+func (s *Service) redTeamFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord, attempt int) (string, error) {
 	c, err := s.pd().LatestCheck(ctx, req.ID, attempt)
-	if err != nil || c == nil || c.Status != RTFlagged {
-		return ""
+	if err != nil {
+		return "", err
+	}
+	if c == nil || c.Status != RTFlagged {
+		return "", nil
 	}
 	var report schema.RedTeamReport
 	_ = json.Unmarshal(c.Report, &report)
@@ -540,7 +541,7 @@ func (s *Service) redTeamFeedback(ctx context.Context, req *sqlite.GroupRequirem
 			fmt.Fprintf(&b, "- [%s] %s (%s)\n", is.Code, is.Message, is.Field)
 		}
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // priorFeedback is the revision-prompt feedback: the P7 review
@@ -549,13 +550,24 @@ func (s *Service) redTeamFeedback(ctx context.Context, req *sqlite.GroupRequirem
 // When red team sent the requirement back, the review round PASSED,
 // so the P7 part finds nothing and the red-team section is the only
 // feedback — which is correct.
-func (s *Service) priorFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) string {
-	fb := s.priorReviewFeedback(ctx, req)
+func (s *Service) priorFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) (string, error) {
+	fb, err := s.priorReviewFeedback(ctx, req)
+	if err != nil {
+		return "", err
+	}
 	// P9 (§2.8f): the FIRST proposal of a cycle that began with a
 	// result revision carries the result reviewers' feedback.
 	if req.Cycle > 1 && s.resultsEnabled() {
-		if count, err := s.reqRepo.CountProposals(ctx, req.ID); err == nil && int(count)+1 == req.CycleStartAttempt {
-			if rf := s.resultFeedback(ctx, req); rf != "" {
+		count, err := s.reqRepo.CountProposals(ctx, req.ID)
+		if err != nil {
+			return "", err
+		}
+		if int(count)+1 == req.CycleStartAttempt {
+			rf, err := s.resultFeedback(ctx, req)
+			if err != nil {
+				return "", err
+			}
+			if rf != "" {
 				if fb != "" {
 					fb = rf + "\n\n" + fb
 				} else {
@@ -565,17 +577,24 @@ func (s *Service) priorFeedback(ctx context.Context, req *sqlite.GroupRequiremen
 		}
 	}
 	if !s.pushdownEnabled() {
-		return fb
+		return fb, nil
 	}
 	count, err := s.reqRepo.CountProposals(ctx, req.ID)
-	if err != nil || count == 0 {
-		return fb
+	if err != nil {
+		return "", err
 	}
-	if rt := s.redTeamFeedback(ctx, req, int(count)); rt != "" {
+	if count == 0 {
+		return fb, nil
+	}
+	rt, err := s.redTeamFeedback(ctx, req, int(count))
+	if err != nil {
+		return "", err
+	}
+	if rt != "" {
 		if fb != "" {
 			fb += "\n\n"
 		}
 		fb += rt
 	}
-	return fb
+	return fb, nil
 }

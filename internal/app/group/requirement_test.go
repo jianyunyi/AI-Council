@@ -41,6 +41,20 @@ func (f *fakeProvider) callCount() int {
 	return f.calls
 }
 
+type failingAIModelDirectory struct{ err error }
+
+func (f failingAIModelDirectory) GetAIModel(context.Context, string, string) (AIModelInfo, error) {
+	return AIModelInfo{}, f.err
+}
+
+func (f failingAIModelDirectory) FindAIModelByHandle(context.Context, string, string) (AIModelInfo, error) {
+	return AIModelInfo{}, f.err
+}
+
+func (f failingAIModelDirectory) SearchAIModels(context.Context, string, int, string) ([]AIModelInfo, error) {
+	return nil, f.err
+}
+
 const validPlanJSON = `{"version":1,"commands":[{"executable":"echo","args":["hi"],"timeout_seconds":60,"purpose":"demo"}]}`
 
 type p6testEnv struct {
@@ -189,6 +203,41 @@ func TestDispatchCreatesRequirementCardAndProposal(t *testing.T) {
 	}
 }
 
+func TestRequirementViewMissingJobIsOptionalButStorageErrorsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	e := newP6Env(t)
+	g := e.mkGroup(t, nil)
+	dispatch(t, e, alice, g.ID, "@claude-x please plan the migration")
+	reqs, _, err := e.reqs.ListRequirements(ctx, store.RequirementFilter{GroupID: g.ID})
+	if err != nil || len(reqs) != 1 {
+		t.Fatalf("requirements = %d, err = %v, want one requirement", len(reqs), err)
+	}
+	if err := e.repo.DB().Where("requirement_id = ?", reqs[0].ID).Delete(&store.GroupJobRecord{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	view, err := e.svc.GetRequirement(ctx, alice, g.ID, reqs[0].ID)
+	if err != nil {
+		t.Fatalf("missing optional job should not hide requirement: %v", err)
+	}
+	if view.Job != nil {
+		t.Fatalf("job view = %+v, want nil for missing job", view.Job)
+	}
+
+	e2 := newP6Env(t)
+	g2 := e2.mkGroup(t, nil)
+	dispatch(t, e2, alice, g2.ID, "@claude-x please plan the migration")
+	reqs2, _, err := e2.reqs.ListRequirements(ctx, store.RequirementFilter{GroupID: g2.ID})
+	if err != nil || len(reqs2) != 1 {
+		t.Fatalf("requirements = %d, err = %v, want one requirement", len(reqs2), err)
+	}
+	if err := e2.repo.DB().Migrator().DropTable(&store.GroupJobRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e2.svc.GetRequirement(ctx, alice, g2.ID, reqs2[0].ID); err == nil {
+		t.Fatal("storage failure while loading optional job must not be swallowed")
+	}
+}
+
 func TestDispatchFanOutTwoAIs(t *testing.T) {
 	e := newP6Env(t)
 	ctx := context.Background()
@@ -295,6 +344,71 @@ func TestProposalInvalidPlanFailsWithoutRepair(t *testing.T) {
 	}
 }
 
+func TestProposalFailureEventsPublishBeforeConcurrentRetry(t *testing.T) {
+	e := newP6Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	e.prov.fn = func(int, InvokeRequest) (InvokeResult, error) {
+		return InvokeResult{Content: `{"version":1,"patches":[],"commands":[]}`}, nil
+	}
+	sub := e.svc.Hub().Subscribe(g.ID, alice.UserID)
+	defer sub.Close()
+	dispatch(t, e, alice, g.ID, "@claude-x fail then retry")
+	view := e.onlyRequirement(t, g.ID)
+	job, err := e.svc.claimNext(ctx, "wpublish")
+	if err != nil || job == nil {
+		t.Fatalf("claim proposal job = %v, %v", job, err)
+	}
+
+	committed := make(chan struct{})
+	releasePublish := make(chan struct{})
+	e.svc.beforeProposalEventsPublish = func() {
+		close(committed)
+		<-releasePublish
+	}
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- e.svc.runProposalJob(ctx, "wpublish", job) }()
+	select {
+	case <-committed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("proposal failure transaction did not reach event publication")
+	}
+
+	retryStarted := make(chan struct{})
+	retryDone := make(chan error, 1)
+	go func() {
+		close(retryStarted)
+		_, err := e.svc.RetryRequirement(ctx, alice, g.ID, view.ID)
+		retryDone <- err
+	}()
+	<-retryStarted
+	select {
+	case err := <-retryDone:
+		t.Fatalf("retry completed before earlier failure events were published: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releasePublish)
+	if err := <-workerDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-retryDone; err != nil {
+		t.Fatal(err)
+	}
+
+	lastSeq := int64(0)
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Seq <= lastSeq {
+				t.Fatalf("live events out of sequence: got %d after %d", ev.Seq, lastSeq)
+			}
+			lastSeq = ev.Seq
+		default:
+			return
+		}
+	}
+}
+
 func TestProposalProviderDownRetriesThenFails(t *testing.T) {
 	e := newP6Env(t)
 	ctx := context.Background()
@@ -393,6 +507,203 @@ func TestRetryFailedRequirementReproposes(t *testing.T) {
 	req = e.onlyRequirement(t, g.ID)
 	if req.State != ReqProposed {
 		t.Fatalf("state = %s, want proposed", req.State)
+	}
+}
+
+func TestProposalFailureFromCancelledLeaseCannotRewriteRequirement(t *testing.T) {
+	e := newP6Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	dispatch(t, e, alice, g.ID, "@claude-x cancel while the worker is active")
+	view := e.onlyRequirement(t, g.ID)
+	req, err := e.reqs.GetRequirement(ctx, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.svc.claimNext(ctx, "worker-old")
+	if err != nil || job == nil {
+		t.Fatalf("claim = %v, %v", job, err)
+	}
+
+	if _, err := e.svc.CancelRequirement(ctx, alice, g.ID, req.ID, "cancelled by requester"); err != nil {
+		t.Fatal(err)
+	}
+	err = e.svc.failAndComplete(ctx, "worker-old", job, req, FailInvalidPlan, "late invalid reply")
+	if !errors.Is(err, store.ErrJobLeaseLost) {
+		t.Fatalf("stale failure err = %v, want ErrJobLeaseLost", err)
+	}
+	current, err := e.reqs.GetRequirement(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != ReqCancelled || current.FailureCode != "" {
+		t.Fatalf("stale worker changed cancelled requirement: state=%s code=%s", current.State, current.FailureCode)
+	}
+	storedJob, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storedJob.State != "cancelled" {
+		t.Fatalf("job state = %s, want cancelled", storedJob.State)
+	}
+}
+
+func TestProposalTransientLookupErrorsAreNotFinalized(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		before func(*testing.T, *p6testEnv)
+	}{
+		{
+			name: "member query",
+			before: func(t *testing.T, e *p6testEnv) {
+				t.Helper()
+				if err := e.repo.DB().Migrator().DropTable(&store.ChatGroupMemberRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "model directory query",
+			before: func(_ *testing.T, e *p6testEnv) {
+				e.svc.models = failingAIModelDirectory{err: errors.New("temporary model directory failure")}
+			},
+		},
+		{
+			name: "message context query",
+			before: func(t *testing.T, e *p6testEnv) {
+				t.Helper()
+				if err := e.repo.DB().Migrator().DropTable(&store.ChatMessageRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "revision feedback query",
+			before: func(t *testing.T, e *p6testEnv) {
+				t.Helper()
+				if err := e.repo.DB().Migrator().DropTable(&store.RequirementProposalRecord{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newP6Env(t)
+			g := e.mkGroup(t, nil)
+			dispatch(t, e, alice, g.ID, "@claude-x plan with context")
+			view := e.onlyRequirement(t, g.ID)
+			job, err := e.svc.claimNext(ctx, "wtransient")
+			if err != nil || job == nil {
+				t.Fatalf("claim = %v, %v", job, err)
+			}
+			tc.before(t, e)
+			if err := e.svc.runProposalJob(ctx, "wtransient", job); err == nil {
+				t.Fatal("proposal worker swallowed a transient lookup error")
+			}
+			current, err := e.reqs.GetRequirement(ctx, view.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.State != ReqProposing || current.FailureCode != "" {
+				t.Fatalf("transient lookup error finalized requirement: state=%s failure=%s", current.State, current.FailureCode)
+			}
+			if calls := e.prov.callCount(); calls != 0 {
+				t.Fatalf("provider calls = %d after lookup error, want 0", calls)
+			}
+		})
+	}
+}
+
+func TestRequirementViewDoesNotSwallowJobQueryError(t *testing.T) {
+	e := newP6Env(t)
+	g := e.mkGroup(t, nil)
+	dispatch(t, e, alice, g.ID, "@claude-x check durable job status")
+	_ = e.onlyRequirement(t, g.ID) // confirm the view is readable before fault injection
+	if err := e.repo.DB().Migrator().DropTable(&store.GroupJobRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.ListRequirements(context.Background(), alice, g.ID, ListRequirementsInput{}); err == nil {
+		t.Fatal("requirement list returned a partial success after job query failure")
+	}
+}
+
+func TestOldFailedProposalFinalizerCannotFailRetriedGenerationAndIsIdempotent(t *testing.T) {
+	e := newP6Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	dispatch(t, e, alice, g.ID, "@claude-x retry after a failed proposal")
+	view := e.onlyRequirement(t, g.ID)
+	req, err := e.reqs.GetRequirement(ctx, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldJob, err := e.reqs.GetJobForRequirement(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldJob.WorkflowGeneration != req.WorkflowGeneration {
+		t.Fatalf("initial job generation=%d requirement generation=%d", oldJob.WorkflowGeneration, req.WorkflowGeneration)
+	}
+	if err := e.repo.DB().Model(&store.GroupJobRecord{}).Where("id = ?", oldJob.ID).Updates(map[string]any{
+		"state": "failed", "lease_epoch": int64(1), "attempts": 3, "last_error": "provider exhausted", "finished_at": *e.clock,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	ok, err := e.reqs.UpdateRequirementState(ctx, req.ID, []string{ReqDispatched}, req.Version, map[string]any{
+		"state": ReqFailed, "failure_code": FailProviderError, "failure_detail": "provider exhausted",
+		"terminal_at": *e.clock, "state_changed_at": *e.clock, "updated_at": *e.clock,
+	})
+	if err != nil || !ok {
+		t.Fatalf("prepare failed requirement: ok=%v err=%v", ok, err)
+	}
+	oldJob, err = e.reqs.GetJob(ctx, oldJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.svc.RetryRequirement(ctx, alice, g.ID, req.ID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := e.reqs.GetRequirement(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newJob store.GroupJobRecord
+	if err := e.repo.DB().Where("requirement_id = ? AND workflow_generation = ?", req.ID, retried.WorkflowGeneration).Take(&newJob).Error; err != nil {
+		t.Fatal(err)
+	}
+	if retried.State != ReqDispatched || retried.WorkflowGeneration != req.WorkflowGeneration+1 || newJob.WorkflowGeneration != retried.WorkflowGeneration {
+		t.Fatalf("retry generation mismatch: requirement=%+v job=%+v", retried, newJob)
+	}
+
+	for i := 0; i < 2; i++ { // first recovery, then replay after a simulated post-commit crash
+		if err := e.svc.finalizeFailedProposalJob(ctx, oldJob, FailProviderError, "stale failure"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := e.reqs.GetRequirement(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.State != ReqDispatched || after.WorkflowGeneration != retried.WorkflowGeneration || after.FailureCode != "" {
+		t.Fatalf("old finalizer overwrote retried generation: state=%s generation=%d code=%s", after.State, after.WorkflowGeneration, after.FailureCode)
+	}
+	var failureCards int64
+	if err := e.repo.DB().Model(&store.ChatMessageRecord{}).
+		Where("requirement_id = ? AND kind = ? AND status = ?", req.ID, KindProposalCard, "final").Count(&failureCards).Error; err != nil {
+		t.Fatal(err)
+	}
+	if failureCards != 0 {
+		t.Fatalf("stale finalizer created %d proposal failure cards", failureCards)
+	}
+	finalized, err := e.reqs.GetJob(ctx, oldJob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalized.FinalizedAt == nil {
+		t.Fatal("stale failed job was not durably finalized")
 	}
 }
 

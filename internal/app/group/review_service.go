@@ -786,7 +786,8 @@ func (s *Service) ReviseRequirement(ctx context.Context, a Actor, gid, rid strin
 	fields := map[string]any{
 		"state": ReqDispatched, "failure_code": "", "failure_detail": "",
 		"current_proposal_id": "", "terminal_at": nil, "revision_source": "",
-		"state_changed_at": now, "updated_at": now,
+		"workflow_generation": rec.WorkflowGeneration + 1,
+		"state_changed_at":    now, "updated_at": now,
 	}
 	if rec.RevisionSource == RevisionFromResult {
 		if rec.Cycle >= maxCycles(policy) {
@@ -812,7 +813,8 @@ func (s *Service) ReviseRequirement(ctx context.Context, a Actor, gid, rid strin
 		job := &sqlite.GroupJobRecord{
 			ID: newID("job_"), GroupID: gid, RequirementID: rid, Kind: JobKindPropose,
 			State: "queued", SerialKey: gid + ":" + rec.AssigneeMemberID, MaxAttempts: 3,
-			AvailableAt: now, CreatedAt: now, UpdatedAt: now,
+			WorkflowGeneration: rec.WorkflowGeneration + 1,
+			AvailableAt:        now, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := txReq.EnqueueJob(ctx, job); err != nil {
 			return nil, err
@@ -958,18 +960,22 @@ func (s *Service) reviseAllowed(ctx context.Context, rec *sqlite.GroupRequiremen
 
 // priorReviewFeedback returns the revealed feedback of the closed
 // changes_requested round over the CURRENT latest proposal, or "" when
-// the next proposal is not a revision.
-func (s *Service) priorReviewFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) string {
+// the next proposal is not a revision. Query errors are returned so a
+// revision is never generated without feedback it is required to address.
+func (s *Service) priorReviewFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) (string, error) {
 	if s.reqRepo == nil {
-		return ""
+		return "", nil
 	}
 	count, err := s.reqRepo.CountProposals(ctx, req.ID)
-	if err != nil || count == 0 {
-		return ""
+	if err != nil {
+		return "", err
+	}
+	if count == 0 {
+		return "", nil
 	}
 	rounds, err := s.reviewRepo().ListRounds(ctx, req.ID)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for i := len(rounds) - 1; i >= 0; i-- {
 		r := &rounds[i]
@@ -984,12 +990,15 @@ func (s *Service) priorReviewFeedback(ctx context.Context, req *sqlite.GroupRequ
 		}
 		decs, err := s.reviewRepo().ListDecisions(ctx, r.ID)
 		if err != nil {
-			return ""
+			return "", err
 		}
-		authors, _, _ := s.authorMap(ctx, req.GroupID)
-		return formatPriorFeedback(r, decs, authors)
+		authors, _, err := s.authorMap(ctx, req.GroupID)
+		if err != nil {
+			return "", err
+		}
+		return formatPriorFeedback(r, decs, authors), nil
 	}
-	return ""
+	return "", nil
 }
 
 // ---------- the review worker ----------
@@ -1005,8 +1014,11 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 		return s.completeJob(ctx, workerID, job)
 	}
 	dec, err := s.reviewRepo().GetDecision(ctx, job.TargetID)
-	if err != nil {
+	if errors.Is(err, sqlite.ErrReviewNotFound) {
 		return s.completeJob(ctx, workerID, job) // decision gone; nothing to do
+	}
+	if err != nil {
+		return err
 	}
 	if dec.Status != DecisionPending && dec.Status != DecisionRunning {
 		return s.completeJob(ctx, workerID, job) // already final
@@ -1016,7 +1028,13 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 		return err
 	}
 	round, err := s.reviewRepo().GetRound(ctx, dec.RoundID)
-	if err != nil || round.Status != RoundOpen {
+	if errors.Is(err, sqlite.ErrReviewNotFound) {
+		return s.completeJob(ctx, workerID, job)
+	}
+	if err != nil {
+		return err
+	}
+	if round.Status != RoundOpen {
 		return s.completeJob(ctx, workerID, job)
 	}
 	if req.State != expectedReviewState(round.Stage) {
@@ -1038,7 +1056,13 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 		}
 	}
 	info, err := s.groupAIModel(ctx, req.GroupID, dec.ReviewerAIModel)
-	if err != nil || info.Status != "active" {
+	if errors.Is(err, ErrDirectoryNotFound) {
+		return s.failReviewDecision(ctx, workerID, job, dec, FailReviewerModelGone)
+	}
+	if err != nil {
+		return err
+	}
+	if info.Status != "active" {
 		return s.failReviewDecision(ctx, workerID, job, dec, FailReviewerModelGone)
 	}
 	g, err := s.repo.GetGroup(ctx, job.GroupID)
@@ -1056,20 +1080,26 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 	if round.Stage == StageResult {
 		sub, err := s.results().GetSubmission(ctx, round.SubmissionID)
 		if err != nil {
-			return s.failReviewDecision(ctx, workerID, job, dec, FailInternal)
+			if errors.Is(err, sqlite.ErrSubmissionNotFound) {
+				return s.failReviewDecision(ctx, workerID, job, dec, FailInternal)
+			}
+			return err
 		}
 		if sub.ResultHash != round.PlanHash {
 			return s.failReviewDecision(ctx, workerID, job, dec, FailReviewPlanChanged)
 		}
 		arts, err := s.results().ListArtifactsForSubmission(ctx, sub.ID)
 		if err != nil {
-			return s.failReviewDecision(ctx, workerID, job, dec, FailInternal)
+			return err
 		}
 		system, user = s.buildResultReviewPrompt(ctx, req, sub, arts, acceptance)
 	} else {
 		proposal, err := s.reqRepo.GetProposal(ctx, round.ProposalID)
 		if err != nil {
-			return s.failReviewDecision(ctx, workerID, job, dec, FailInternal)
+			if errors.Is(err, sqlite.ErrRequirementNotFound) {
+				return s.failReviewDecision(ctx, workerID, job, dec, FailInternal)
+			}
+			return err
 		}
 		if planHashOf(proposal.PlanJSON) != round.PlanHash {
 			return s.failReviewDecision(ctx, workerID, job, dec, FailReviewPlanChanged)

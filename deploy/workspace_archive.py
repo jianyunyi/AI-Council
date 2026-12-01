@@ -196,13 +196,14 @@ def read_env_workspace(env_file):
     return value or "../workspaces"
 
 
-def workspace_path(explicit, env_file):
+def workspace_path(explicit, env_file, compose_file=None):
     if explicit:
         return checked_path(explicit, directory=True)
     path = Path(read_env_workspace(full_path(env_file)))
     # Compose paths use the compose-file directory, not the env-file directory.
     if not path.is_absolute():
-        path = Path(__file__).absolute().parent / path
+        compose_dir = full_path(compose_file).parent if compose_file else Path(__file__).absolute().parent
+        path = compose_dir / path
     return checked_path(path, directory=True)
 
 
@@ -634,7 +635,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "backup":
-            source = workspace_path(args.workspace_directory, args.env_file)
+            source = workspace_path(args.workspace_directory, args.env_file, args.compose_file)
             if args.quiesce_compose:
                 result = quiesced_compose_backup(source, args.backup_directory, args.output, args.env_file, args.compose_file)
             else:

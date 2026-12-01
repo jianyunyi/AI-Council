@@ -11,6 +11,7 @@ import (
 // convention of the sibling repos.
 var (
 	ErrSubmissionNotFound    = errors.New("result submission not found")
+	ErrSubmissionNotOpen     = errors.New("result submission manifest is immutable")
 	ErrGroupArtifactNotFound = errors.New("group artifact not found")
 )
 
@@ -80,7 +81,19 @@ func (r *ResultRepo) FindArtifact(ctx context.Context, submissionID, sourceID st
 }
 
 func (r *ResultRepo) CreateArtifact(ctx context.Context, a *GroupArtifactRecord) error {
-	return r.db.WithContext(ctx).Create(a).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var sub ResultSubmissionRecord
+		if err := tx.WithContext(ctx).Where("id = ?", a.SubmissionID).Take(&sub).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSubmissionNotFound
+			}
+			return err
+		}
+		if sub.Status != "collecting" && sub.Status != "summarizing" {
+			return ErrSubmissionNotOpen
+		}
+		return tx.WithContext(ctx).Create(a).Error
+	})
 }
 
 func (r *ResultRepo) ListArtifactsForSubmission(ctx context.Context, submissionID string) ([]GroupArtifactRecord, error) {
@@ -118,5 +131,40 @@ func (r *ResultRepo) SumCopiedBytes(ctx context.Context, submissionID string) (i
 }
 
 func (r *ResultRepo) UpdateArtifact(ctx context.Context, id string, fields map[string]any) error {
-	return r.db.WithContext(ctx).Model(&GroupArtifactRecord{}).Where("id = ?", id).Updates(fields).Error
+	allowed := map[string]struct{}{
+		"name": {}, "kind": {}, "media_type": {}, "size_bytes": {}, "sha256": {},
+		"status": {}, "copy_ref": {}, "detail": {},
+	}
+	for name := range fields {
+		if _, ok := allowed[name]; !ok {
+			return errors.New("result artifact update contains immutable field")
+		}
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var artifact GroupArtifactRecord
+		if err := tx.WithContext(ctx).Where("id = ?", id).Take(&artifact).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrGroupArtifactNotFound
+			}
+			return err
+		}
+		var sub ResultSubmissionRecord
+		if err := tx.WithContext(ctx).Where("id = ?", artifact.SubmissionID).Take(&sub).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSubmissionNotFound
+			}
+			return err
+		}
+		if sub.Status != "collecting" && sub.Status != "summarizing" {
+			return ErrSubmissionNotOpen
+		}
+		result := tx.WithContext(ctx).Model(&GroupArtifactRecord{}).Where("id = ?", id).Updates(fields)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrGroupArtifactNotFound
+		}
+		return nil
+	})
 }
