@@ -753,3 +753,57 @@ func TestP6EventsGapless(t *testing.T) {
 		}
 	}
 }
+
+func TestRunClaimedJobDrainsUnknownKindWithoutProposalEffects(t *testing.T) {
+	e := newP6Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	dispatch(t, e, alice, g.ID, "@claude-x process future job")
+	req := e.onlyRequirement(t, g.ID)
+
+	var queued store.GroupJobRecord
+	db := e.repo.DB()
+	if err := db.WithContext(ctx).Where("requirement_id = ?", req.ID).Take(&queued).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithContext(ctx).Model(&store.GroupJobRecord{}).Where("id = ?", queued.ID).
+		Update("kind", "future_kind").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	job, err := e.svc.claimNext(ctx, "wunknown")
+	if err != nil || job == nil {
+		t.Fatalf("claim unknown job = %v, %v", job, err)
+	}
+	if err := e.svc.runClaimedJob(ctx, "wunknown", job); err != nil {
+		t.Fatal(err)
+	}
+
+	var persisted store.GroupJobRecord
+	if err := db.WithContext(ctx).Where("id = ?", job.ID).Take(&persisted).Error; err != nil {
+		t.Fatal(err)
+	}
+	if persisted.State != "done" {
+		t.Fatalf("unknown job state = %q, want done", persisted.State)
+	}
+	if calls := e.prov.callCount(); calls != 0 {
+		t.Fatalf("unknown job triggered %d provider calls, want 0", calls)
+	}
+	var invocations, proposals int64
+	if err := db.WithContext(ctx).Model(&store.GroupModelInvocationRecord{}).Where("job_id = ?", job.ID).Count(&invocations).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithContext(ctx).Model(&store.RequirementProposalRecord{}).Where("requirement_id = ?", req.ID).Count(&proposals).Error; err != nil {
+		t.Fatal(err)
+	}
+	if invocations != 0 || proposals != 0 {
+		t.Fatalf("unknown job wrote invocations=%d proposals=%d, want both zero", invocations, proposals)
+	}
+	current, err := e.reqs.GetRequirement(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != ReqDispatched {
+		t.Fatalf("unknown job changed requirement state to %q, want dispatched", current.State)
+	}
+}

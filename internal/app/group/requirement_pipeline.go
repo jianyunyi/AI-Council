@@ -93,6 +93,8 @@ func (s *Service) runJob(ctx context.Context, workerID string, job *sqlite.Group
 
 func (s *Service) runClaimedJob(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) error {
 	switch job.Kind {
+	case JobKindPropose:
+		return s.runProposalJob(ctx, workerID, job)
 	case JobKindReview:
 		return s.runReviewJob(ctx, workerID, job)
 	case JobKindRedTeam:
@@ -100,7 +102,9 @@ func (s *Service) runClaimedJob(ctx context.Context, workerID string, job *sqlit
 	case JobKindResult:
 		return s.runResultJob(ctx, workerID, job)
 	default:
-		return s.runProposalJob(ctx, workerID, job)
+		// Never infer a job's semantics from its kind. A future or corrupted
+		// kind must not trigger proposal provider calls or mutate a requirement.
+		return s.completeJob(ctx, workerID, job)
 	}
 }
 

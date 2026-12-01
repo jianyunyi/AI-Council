@@ -3,6 +3,7 @@ package command
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"time"
@@ -25,6 +26,8 @@ type Result struct {
 }
 type Executor struct{ guard *pathguard.Guard }
 
+const commandWaitDelay = 250 * time.Millisecond
+
 func NewExecutor(guard *pathguard.Guard) *Executor { return &Executor{guard: guard} }
 
 func (e *Executor) Run(ctx context.Context, spec Spec) (Result, error) {
@@ -41,6 +44,11 @@ func (e *Executor) Run(ctx context.Context, spec Spec) (Result, error) {
 		return Result{}, err
 	}
 	cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
+	configureProcessGroup(cmd)
+	// A descendant can inherit stdout/stderr after the direct command exits.
+	// Bound os/exec's pipe-drain wait; the platform hook below then cleans up
+	// any remaining members of the command's process group.
+	cmd.WaitDelay = commandWaitDelay
 	// Commands are unconfined. cmd.Dir reopens a pathname and does not inherit
 	// the file API's pinned capability; programs can access the entire host
 	// authority of this process. Service permits this only for trusted local
@@ -51,7 +59,11 @@ func (e *Executor) Run(ctx context.Context, spec Spec) (Result, error) {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	started := time.Now()
 	err = cmd.Run()
+	cleanupErr := cleanupProcessGroup(cmd)
 	result := Result{Stdout: stdout.String(), Stderr: stderr.String(), Duration: time.Since(started), TimedOut: ctx.Err() == context.DeadlineExceeded}
+	if cleanupErr != nil {
+		return result, fmt.Errorf("terminate command process group: %w", cleanupErr)
+	}
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()
 	} else {
