@@ -56,12 +56,12 @@ func extractCallSpecs(mentions []sqlite.ChatMentionRecord, authors map[string]Me
 // validateAssignee checks a dispatch target can actually be invoked: the
 // member is a live AI member, the model is active, and its dedicated
 // workspace finished provisioning (P4 states).
-func (s *Service) validateAssignee(ctx context.Context, memberID string, authors map[string]MemberView) (MemberView, AIModelInfo, error) {
+func (s *Service) validateAssignee(ctx context.Context, gid, memberID string, authors map[string]MemberView) (MemberView, AIModelInfo, error) {
 	view, ok := authors[memberID]
 	if !ok || view.MemberType != MemberAI || view.RemovedAt != nil {
 		return MemberView{}, AIModelInfo{}, errAssigneeNotActive
 	}
-	info, err := s.models.GetAIModel(ctx, view.AIModelID)
+	info, err := s.groupAIModel(ctx, gid, view.AIModelID)
 	if err != nil {
 		if errors.Is(err, ErrDirectoryNotFound) {
 			return MemberView{}, AIModelInfo{}, errAIModelNotFound

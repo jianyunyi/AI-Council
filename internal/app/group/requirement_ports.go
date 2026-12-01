@@ -79,11 +79,12 @@ type InvokeMessage struct {
 
 // InvokeRequest is a single model invocation on behalf of a group.
 type InvokeRequest struct {
+	OwnerID   string // owning group authority, including background invocations
 	AIModelID string
 	Model     string
+	Purpose   string // invocation purpose; selects the structured response schema
 	Messages  []InvokeMessage
-	// JSONMode asks the adapter to request structured JSON output (the
-	// execution-plan schema) when the provider supports it.
+	// JSONMode asks the adapter to enforce the response schema for Purpose.
 	JSONMode    bool
 	Temperature float64
 }

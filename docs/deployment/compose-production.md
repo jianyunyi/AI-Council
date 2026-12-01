@@ -6,6 +6,17 @@ is the only service that publishes host ports (`80` and `443`). Council has a
 separate egress network solely so that it can call configured model providers;
 it does not publish a Council port.
 
+Keep Council replicas at **one** and its SQLite database on a local filesystem,
+never a network filesystem. Council locks the database inode before opening it;
+this single-instance guard does not provide multi-instance or HA support. Runner
+defaults to shared mode, which continues to deny workspace context reads and
+patch/command execution. Supported file access now uses pinned directory
+capabilities; OS command sandboxing and the other multi-instance requirements
+remain unfinished. Windows Runner capability access fails closed pending native
+filename-alias validation; see the platform limits in `docs/operations/single-host.md`.
+See [the safety and ownership limits](../operations/single-host.md#council-sqlite-instance-ownership)
+before deployment.
+
 ## Prerequisites
 
 - Docker Engine with the Docker Compose v2 plugin.
@@ -163,11 +174,87 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml down
 
 `down` does not remove the named volumes. The stack persists Caddy state in
 `caddy-data` and `caddy-config`, Council SQLite state and artifacts in
-`council-data`, Runner idempotency state in `runner-data`, and the managed
-workspace in `workspace-data`. Before host, Docker, or application upgrades,
-stop the stack and take a restorable, access-controlled backup of every named
-volume—especially `council-data` and `workspace-data`. List the resolved volume
-names with `docker volume ls`; Compose prefixes names with its project name.
-Test restoration on a separate host before relying on a backup. Do not run
-`docker compose down --volumes` unless intentionally destroying all Council,
-Runner, workspace, and Caddy data.
+`council-data`, Runner idempotency state in `runner-data`, and Prometheus history
+in `prometheus-data`. The Runner's
+`/workspace` is **not** a named volume: it is the host directory selected by
+`WORKSPACE_DIRECTORY` (default `../workspaces`) and bind-mounted by Compose.
+The regular `deploy/backup.ps1` archive covers Council DB, Runner DB, and
+artifacts only; it deliberately does not cover that external workspace, Caddy
+state, or Prometheus history. Protect those named volumes separately when they
+are needed for recovery. TLS certificate/key files are also external bind mounts.
+
+Back up the external workspace separately with the dedicated operation below.
+It requires Python 3.8 or newer on the host, using only its standard library;
+the PowerShell scripts are thin wrappers. Workspace backup stops the running
+Council and Runner services, verifies both are stopped before scanning and
+again before publishing, and restarts only those that were previously running
+in a finally path. Restart failures are reported even after an archive succeeds.
+Stop all other workspace writers yourself, keep Compose lifecycle control
+exclusive, and keep the workspace and backup/restore parent directories under
+the operator's control throughout the operation. Restore requires stopped writers.
+
+```powershell
+pwsh -File deploy/workspace-backup.ps1
+pwsh -File deploy/workspace-restore.ps1 `
+  -Archive .data/backups/aicouncil-workspace-YYYYMMDD-HHMMSS-MICROSECONDS.zip `
+  -Destination ../workspaces-restored
+```
+
+Without PowerShell, invoke the same implementation directly:
+
+```sh
+python3 -B deploy/workspace_archive.py backup --quiesce-compose --workspace-directory /srv/aicouncil/workspaces --backup-directory /srv/backups
+python3 -B deploy/workspace_archive.py restore --archive /srv/backups/aicouncil-workspace-YYYYMMDD-HHMMSS-MICROSECONDS.zip --destination /srv/aicouncil/workspaces-restored
+```
+
+With no explicit workspace path, the backup reads `WORKSPACE_DIRECTORY` from
+the process environment first, then `deploy/.env`, with `../workspaces` as the
+Compose default. Relative values from this configuration are resolved from
+`deploy/`, matching the Compose file. Simple quoted literals and inline comments
+are supported; interpolated/escaped Compose values require an explicit
+`-WorkspaceDirectory` (CLI: `--workspace-directory`) containing the actual
+resolved host path. Explicit relative paths use the current working directory.
+Verify that this selects the same directory as the running Compose deployment.
+
+The optional `-Output` / `--output` is a `.zip` **file name inside** the backup
+directory, never an alternate path. That directory must be outside the workspace.
+Backup never overwrites an existing archive. Restore requires an existing,
+link-free parent directory and a destination that does not exist, including a
+dangling link. It verifies the manifest, every file size and SHA-256, and ZIP
+integrity in a private staging directory before publishing the result without
+replacing any destination. Failed operations remove their temporary archive or
+staging tree. Publication requires a filesystem supporting hard links for backup;
+restore supports Windows or Linux with `renameat2(RENAME_NOREPLACE)` and fails
+closed when that operation is unavailable.
+
+The versioned archive uses separate metadata and payload namespaces, so a
+workspace's own `manifest.json` is ordinary data. It includes regular file bytes,
+hidden files, empty directories, and file/directory/root modification times
+(subject to destination filesystem precision). On POSIX it also restores only
+the ordinary `rwx` permission bits, including executable bits. It does **not**
+preserve owners/groups, ACLs, extended attributes, Windows attributes, creation
+or access times, special mode bits, sparse allocation, or hard-link identity.
+Links/reparse points and special files are rejected, including links in the
+source root or its ancestors and in backup/restore parent paths. Portable path
+rules reject traversal, absolute paths, Windows device/stream names, trailing
+dots/spaces, and case/Unicode-normalization collisions rather than silently
+renaming data. The manifest is limited to 16 MiB.
+
+Backup revalidates file identities and hashes after scanning to detect edits to
+earlier files while later files were read. This is still a file-level snapshot,
+not a cross-process or cross-volume transaction; stop the application and all
+other workspace writers for the whole operation. No userspace scan can prevent
+a new edit after that final pass. The archive does not synchronize with the
+regular DB/artifact archive. SHA-256 detects accidental corruption; the archive
+is neither encrypted nor authenticated. Restore only trusted archives: it
+rejects more than 100,000 entries, a ZIP central directory above 32 MiB, or
+100 GiB of uncompressed regular-file data. Central-directory limits are checked
+before ZIP entry allocation and total data is checked before staging and while
+streaming. Direct Python backup without `--quiesce-compose` is for independently
+quiesced sources; it does not stop or verify any application writer.
+Protect it with the same access controls as the workspace and keep a trusted copy. Linux behavior
+is covered by offline tests; Windows and its filesystem metadata behavior require
+an operator restore drill before use. Test restoration on a separate host before
+relying on a backup. Do not run `docker compose down --volumes` unless
+intentionally destroying all Council, Runner, Caddy, and Prometheus data; it does
+not remove the external workspace directory or certificate/key files.

@@ -15,6 +15,7 @@ import (
 var (
 	ErrRequirementNotFound = errors.New("requirement not found")
 	ErrProposalDuplicate   = errors.New("proposal already exists for requirement and attempt")
+	ErrJobLeaseLost        = errors.New("group job lease lost")
 )
 
 func truncateString(s string, max int) string {
@@ -211,42 +212,114 @@ func (r *RequirementRepo) NextQueuedJob(ctx context.Context, now time.Time) (*Gr
 }
 
 // ClaimJob atomically leases a queued job to owner until leaseUntil. The
-// claim fails (returns false) when the job is not queued, another job with
-// the same SerialKey is currently running under a live lease, or the CAS
-// loses a race. Serialization is enforced HERE (not by the caller) so two
-// workers can never run the same (group, assignee) concurrently.
+// ClaimJob atomically leases a due queued job. The successful claim increments
+// LeaseEpoch, fencing every earlier worker token. SerialKey exclusion and the
+// claim happen in the same SQLite UPDATE statement.
 func (r *RequirementRepo) ClaimJob(ctx context.Context, id, owner string, now, leaseUntil time.Time) (bool, error) {
-	var job GroupJobRecord
-	if err := r.db.WithContext(ctx).Where("id = ?", id).First(&job).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("claim job load: %w", err)
-	}
-	if job.State != "queued" {
-		return false, nil
-	}
-	var running int64
-	err := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
-		Where("serial_key = ? AND state = ? AND lease_expires_at > ? AND id <> ?",
-			job.SerialKey, "running", now, id).
-		Count(&running).Error
-	if err != nil {
-		return false, fmt.Errorf("claim job serial check: %w", err)
-	}
-	if running > 0 {
-		return false, nil
+	if owner == "" || !leaseUntil.After(now) {
+		return false, fmt.Errorf("claim job: invalid owner or lease interval")
 	}
 	res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
-		Where("id = ? AND state = ?", id, "queued").
+		Where("id = ? AND state = ? AND available_at <= ?", id, "queued", now).
+		Where("NOT EXISTS (SELECT 1 FROM group_jobs live WHERE live.serial_key = group_jobs.serial_key AND live.state = ? AND live.lease_expires_at > ? AND live.id <> group_jobs.id)", "running", now).
 		Updates(map[string]any{
 			"state": "running", "lease_owner": owner, "lease_expires_at": leaseUntil,
-			"attempts": job.Attempts + 1, "updated_at": now,
+			"attempts": gorm.Expr("attempts + 1"), "lease_epoch": gorm.Expr("lease_epoch + 1"), "updated_at": now,
 		})
 	if res.Error != nil {
 		return false, fmt.Errorf("claim job: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
+}
+
+// AssertJobLease is intended to run inside the same transaction as the
+// authoritative business-result writes. A separate check followed by a write
+// is not fencing.
+func (r *RequirementRepo) AssertJobLease(ctx context.Context, id, owner string, epoch int64, now time.Time) error {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at > ?", id, "running", owner, epoch, now).
+		Count(&count).Error
+	if err != nil {
+		return fmt.Errorf("assert job lease: %w", err)
+	}
+	if count != 1 {
+		return ErrJobLeaseLost
+	}
+	return nil
+}
+
+func (r *RequirementRepo) AssertJobEpochState(ctx context.Context, id string, epoch int64, state string) error {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_epoch = ?", id, state, epoch).
+		Count(&count).Error
+	if err != nil {
+		return fmt.Errorf("assert job epoch state: %w", err)
+	}
+	if count != 1 {
+		return ErrJobLeaseLost
+	}
+	return nil
+}
+
+// UnfinalizedFailedJobs returns failed pipeline jobs whose business finalizer
+// has not committed yet. It recovers the crash window between retry exhaustion
+// and the terminal domain-state write.
+func (r *RequirementRepo) UnfinalizedFailedJobs(ctx context.Context, kinds []string) ([]GroupJobRecord, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	var rows []GroupJobRecord
+	err := r.db.WithContext(ctx).
+		Where("state = ? AND finalized_at IS NULL AND kind IN ?", "failed", kinds).
+		Order("updated_at ASC, id ASC").Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list unfinalized failed jobs: %w", err)
+	}
+	return rows, nil
+}
+
+// MarkFailedJobFinalized is called in the same transaction as the failed
+// job's authoritative domain writes. Repeating the same token is idempotent;
+// a different epoch is rejected.
+func (r *RequirementRepo) MarkFailedJobFinalized(ctx context.Context, id string, epoch int64, now time.Time) error {
+	res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_epoch = ? AND finalized_at IS NULL", id, "failed", epoch).
+		Updates(map[string]any{"finalized_at": now, "updated_at": now})
+	if res.Error != nil {
+		return fmt.Errorf("mark failed job finalized: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_epoch = ? AND finalized_at IS NOT NULL", id, "failed", epoch).
+		Count(&count).Error; err != nil {
+		return fmt.Errorf("verify failed job finalization: %w", err)
+	}
+	if count == 1 {
+		return nil
+	}
+	return ErrJobLeaseLost
+}
+
+// RenewJobLease extends only the currently held, unexpired fencing token.
+func (r *RequirementRepo) RenewJobLease(ctx context.Context, id, owner string, epoch int64, now, leaseUntil time.Time) error {
+	if !leaseUntil.After(now) {
+		return fmt.Errorf("renew job lease: invalid lease interval")
+	}
+	res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
+		Where("id = ? AND state = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at > ?", id, "running", owner, epoch, now).
+		Updates(map[string]any{"lease_expires_at": leaseUntil, "updated_at": now})
+	if res.Error != nil {
+		return fmt.Errorf("renew job lease: %w", res.Error)
+	}
+	if res.RowsAffected != 1 {
+		return ErrJobLeaseLost
+	}
+	return nil
 }
 
 // RequeueExpiredLeases returns running jobs whose lease has lapsed to the
@@ -260,11 +333,12 @@ func (r *RequirementRepo) RequeueExpiredLeases(ctx context.Context, now time.Tim
 		Find(&expired).Error; err != nil {
 		return nil, fmt.Errorf("find expired leases: %w", err)
 	}
+	active := make([]GroupJobRecord, 0, len(expired))
 	for i := range expired {
 		job := &expired[i]
 		if job.Attempts >= job.MaxAttempts {
 			res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
-				Where("id = ? AND state = ?", job.ID, "running").
+				Where("id = ? AND state = ? AND lease_epoch = ? AND lease_expires_at <= ?", job.ID, "running", job.LeaseEpoch, now).
 				Updates(map[string]any{
 					"state": "failed", "lease_owner": "", "lease_expires_at": nil,
 					"last_error": "worker lease expired; attempts exhausted",
@@ -273,11 +347,15 @@ func (r *RequirementRepo) RequeueExpiredLeases(ctx context.Context, now time.Tim
 			if res.Error != nil {
 				return nil, fmt.Errorf("fail expired job: %w", res.Error)
 			}
+			if res.RowsAffected != 1 {
+				continue
+			}
 			job.State = "failed"
+			active = append(active, *job)
 			continue
 		}
 		res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
-			Where("id = ? AND state = ?", job.ID, "running").
+			Where("id = ? AND state = ? AND lease_epoch = ? AND lease_expires_at <= ?", job.ID, "running", job.LeaseEpoch, now).
 			Updates(map[string]any{
 				"state": "queued", "lease_owner": "", "lease_expires_at": nil,
 				"available_at": now, "updated_at": now,
@@ -285,15 +363,19 @@ func (r *RequirementRepo) RequeueExpiredLeases(ctx context.Context, now time.Tim
 		if res.Error != nil {
 			return nil, fmt.Errorf("requeue expired job: %w", res.Error)
 		}
+		if res.RowsAffected != 1 {
+			continue
+		}
 		job.State = "queued"
+		active = append(active, *job)
 	}
-	return expired, nil
+	return active, nil
 }
 
 // CompleteJob marks a running job done (owner-checked).
-func (r *RequirementRepo) CompleteJob(ctx context.Context, id, owner string, now time.Time) error {
+func (r *RequirementRepo) CompleteJob(ctx context.Context, id, owner string, epoch int64, now time.Time) error {
 	res := r.db.WithContext(ctx).Model(&GroupJobRecord{}).
-		Where("id = ? AND state = ? AND lease_owner = ?", id, "running", owner).
+		Where("id = ? AND state = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at > ?", id, "running", owner, epoch, now).
 		Updates(map[string]any{
 			"state": "done", "lease_expires_at": nil, "updated_at": now, "finished_at": now,
 		})
@@ -301,20 +383,20 @@ func (r *RequirementRepo) CompleteJob(ctx context.Context, id, owner string, now
 		return fmt.Errorf("complete job: %w", res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return ErrRequirementNotFound
+		return ErrJobLeaseLost
 	}
 	return nil
 }
 
 // FailOrRetryJob either requeues a running job with backoff (attempts left)
 // or marks it failed (attempts exhausted). Returns the resulting state.
-func (r *RequirementRepo) FailOrRetryJob(ctx context.Context, id, owner string, now time.Time, backoff time.Duration, cause error) (string, error) {
+func (r *RequirementRepo) FailOrRetryJob(ctx context.Context, id, owner string, epoch int64, now time.Time, backoff time.Duration, cause error) (string, error) {
 	var out string
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job GroupJobRecord
-		if err := tx.Where("id = ? AND state = ? AND lease_owner = ?", id, "running", owner).First(&job).Error; err != nil {
+		if err := tx.Where("id = ? AND state = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at > ?", id, "running", owner, epoch, now).First(&job).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrRequirementNotFound
+				return ErrJobLeaseLost
 			}
 			return err
 		}
@@ -331,7 +413,16 @@ func (r *RequirementRepo) FailOrRetryJob(ctx context.Context, id, owner string, 
 			updates["available_at"] = now.Add(backoff)
 			out = "queued"
 		}
-		return tx.Model(&GroupJobRecord{}).Where("id = ?", id).Updates(updates).Error
+		res := tx.Model(&GroupJobRecord{}).
+			Where("id = ? AND state = ? AND lease_owner = ? AND lease_epoch = ? AND lease_expires_at > ?", id, "running", owner, epoch, now).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrJobLeaseLost
+		}
+		return nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("fail or retry job: %w", err)
@@ -347,7 +438,8 @@ func (r *RequirementRepo) CancelQueuedJobsForRequirement(ctx context.Context, re
 		Where("requirement_id = ? AND state IN ?", requirementID, []string{"queued", "running"}).
 		Updates(map[string]any{
 			"state": "cancelled", "lease_owner": "", "lease_expires_at": nil,
-			"updated_at": now, "finished_at": now,
+			"lease_epoch": gorm.Expr("lease_epoch + 1"),
+			"updated_at":  now, "finished_at": now,
 		})
 	if res.Error != nil {
 		return fmt.Errorf("cancel jobs for requirement: %w", res.Error)

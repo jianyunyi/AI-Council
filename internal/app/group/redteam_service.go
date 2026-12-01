@@ -124,11 +124,19 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 	case RTClear, RTFlagged, RTError, RTSuperseded:
 		return s.completeJob(ctx, workerID, job) // already final
 	}
-	ok, err := pr.TransitionCheck(ctx, check.ID, []string{RTQueued, RTRunning}, map[string]any{"status": RTRunning})
+	started := false
+	err = s.reviewCommit(ctx, job.GroupID, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+		if err := sqlite.NewRequirementRepo(tx.DB()).AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return nil, err
+		}
+		var err error
+		started, err = sqlite.NewPushdownRepo(tx.DB()).TransitionCheck(ctx, check.ID, []string{RTQueued, RTRunning}, map[string]any{"status": RTRunning})
+		return nil, err
+	})
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !started {
 		return s.completeJob(ctx, workerID, job) // another worker owns it
 	}
 	req, err := s.reqRepo.GetRequirement(ctx, check.RequirementID)
@@ -136,18 +144,17 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 		return err
 	}
 	if req.State != ReqReviewPassed || req.CurrentProposalID != check.ProposalID {
-		_, _ = pr.TransitionCheck(ctx, check.ID, []string{RTRunning}, map[string]any{"status": RTSuperseded, "finished_at": s.now()})
-		return s.completeJob(ctx, workerID, job)
+		return s.rtFinish(ctx, check, req, RTSuperseded, "", nil, nil, "requirement moved on", workerID, job, nil)
 	}
 	prop, err := s.reqRepo.GetProposal(ctx, check.ProposalID)
 	if err != nil {
 		return err
 	}
 	if planHashOf(prop.PlanJSON) != check.PlanHash {
-		if err := s.rtFinish(ctx, check, req, RTError, "", nil, nil, "plan_changed", nil); err != nil {
+		if err := s.rtFinish(ctx, check, req, RTError, "", nil, nil, "plan_changed", workerID, job, nil); err != nil {
 			return err
 		}
-		return s.completeJob(ctx, workerID, job)
+		return nil
 	}
 	g, err := s.repo.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -155,10 +162,10 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 	}
 	excluded, err := s.rtExclusions(ctx, req, check.ReviewRoundID)
 	if err != nil {
-		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, "seat_lookup: "+err.Error(), nil); ferr != nil {
+		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, "seat_lookup: "+err.Error(), workerID, job, nil); ferr != nil {
 			return ferr
 		}
-		return s.completeJob(ctx, workerID, job)
+		return nil
 	}
 	slots, err := s.redTeamSeats.RedTeamSeats(ctx, req.GroupID)
 	if err != nil || len(slots) == 0 {
@@ -166,10 +173,10 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 		if err != nil {
 			msg = err.Error()
 		}
-		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, msg, nil); ferr != nil {
+		if ferr := s.rtFinish(ctx, check, req, RTError, "", nil, nil, msg, workerID, job, nil); ferr != nil {
 			return ferr
 		}
-		return s.completeJob(ctx, workerID, job)
+		return nil
 	}
 	seats, independence := selectRedTeamSeats(slots, excluded)
 	var acceptance []string
@@ -200,10 +207,10 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 					status = RTFlagged
 				}
 				if ferr := s.rtFinish(ctx, check, req, status, independence, &seat, &report, "",
-					&rtExtras{issues: issues, failures: failures, invID: invID}); ferr != nil {
+					workerID, job, &rtExtras{issues: issues, failures: failures, invID: invID}); ferr != nil {
 					return ferr
 				}
-				return s.completeJob(ctx, workerID, job)
+				return nil
 			}
 			gerr = council.ErrInvalidArtifact
 		}
@@ -212,10 +219,10 @@ func (s *Service) runRedTeamJob(ctx context.Context, workerID string, job *sqlit
 	}
 	wrapped := fmt.Errorf("%w: %v", council.ErrRedTeamUnavailable, lastErr)
 	if ferr := s.rtFinish(ctx, check, req, RTError, independence, nil, nil, wrapped.Error(),
-		&rtExtras{failures: failures}); ferr != nil {
+		workerID, job, &rtExtras{failures: failures}); ferr != nil {
 		return ferr
 	}
-	return s.completeJob(ctx, workerID, job)
+	return nil
 }
 
 func planFromJSON(b []byte) schema.ExecutionPlan {
@@ -228,7 +235,7 @@ func planFromJSON(b []byte) schema.ExecutionPlan {
 // in the passing round, keyed "profileID|model".
 func (s *Service) rtExclusions(ctx context.Context, req *sqlite.GroupRequirementRecord, roundID string) (map[string]bool, error) {
 	ex := map[string]bool{}
-	if info, err := s.models.GetAIModel(ctx, req.AssigneeAIModelID); err == nil {
+	if info, err := s.groupAIModel(ctx, req.GroupID, req.AssigneeAIModelID); err == nil {
 		ex[info.ProviderProfileID+"|"+info.Model] = true
 	} else {
 		return nil, err
@@ -241,7 +248,7 @@ func (s *Service) rtExclusions(ctx context.Context, req *sqlite.GroupRequirement
 		if d.ReviewerType != MemberAI || d.ReviewerAIModel == "" {
 			continue
 		}
-		if info, err := s.models.GetAIModel(ctx, d.ReviewerAIModel); err == nil {
+		if info, err := s.groupAIModel(ctx, req.GroupID, d.ReviewerAIModel); err == nil {
 			ex[info.ProviderProfileID+"|"+info.Model] = true
 		}
 	}
@@ -261,9 +268,13 @@ func (s *Service) invokeSeat(ctx context.Context, job *sqlite.GroupJobRecord, re
 	if seat.Temperature != nil {
 		temp = *seat.Temperature
 	}
+	g, err := s.repo.GetGroup(ctx, req.GroupID)
+	if err != nil {
+		return "", "", err
+	}
 	start := s.now()
 	res, err := pp.GenerateForProfile(ctx, seat.ProfileID, seat.Model, InvokeRequest{
-		Model: seat.Model, Messages: msgs, JSONMode: true, Temperature: temp,
+		OwnerID: g.OwnerID, Model: seat.Model, Messages: msgs, JSONMode: true, Temperature: temp,
 	})
 	latency := s.now().Sub(start).Milliseconds()
 	inv := &sqlite.GroupModelInvocationRecord{
@@ -291,7 +302,7 @@ func (s *Service) invokeSeat(ctx context.Context, job *sqlite.GroupJobRecord, re
 // rtFinish records the check outcome and moves the requirement in ONE
 // transaction: clear -> awaiting_approval; flagged ->
 // changes_requested; error -> stays review_passed.
-func (s *Service) rtFinish(ctx context.Context, check *sqlite.RedTeamCheckRecord, req *sqlite.GroupRequirementRecord, status, independence string, seat *RedTeamSeat, report *schema.RedTeamReport, errMsg string, x *rtExtras) error {
+func (s *Service) rtFinish(ctx context.Context, check *sqlite.RedTeamCheckRecord, req *sqlite.GroupRequirementRecord, status, independence string, seat *RedTeamSeat, report *schema.RedTeamReport, errMsg, workerID string, job *sqlite.GroupJobRecord, x *rtExtras) error {
 	if x == nil {
 		x = &rtExtras{}
 	}
@@ -315,10 +326,29 @@ func (s *Service) rtFinish(ctx context.Context, check *sqlite.RedTeamCheckRecord
 		fields["seat_failures"] = b
 	}
 	err := s.reviewCommit(ctx, req.GroupID, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if workerID != "" {
+			if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+				return nil, err
+			}
+		} else if job != nil {
+			if err := txReq.AssertJobEpochState(ctx, job.ID, job.LeaseEpoch, "failed"); err != nil {
+				return nil, err
+			}
+		}
 		fields["finished_at"] = at
 		ok, err := sqlite.NewPushdownRepo(tx.DB()).TransitionCheck(ctx, check.ID, []string{RTQueued, RTRunning}, fields)
-		if err != nil || !ok {
+		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			if workerID != "" {
+				return nil, txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at)
+			}
+			if job != nil {
+				return nil, txReq.MarkFailedJobFinalized(ctx, job.ID, job.LeaseEpoch, at)
+			}
+			return nil, nil
 		}
 		var evs []Event
 		switch status {
@@ -352,7 +382,17 @@ func (s *Service) rtFinish(ctx context.Context, check *sqlite.RedTeamCheckRecord
 		if err != nil {
 			return nil, err
 		}
-		return append(evs, ev), nil
+		evs = append(evs, ev)
+		if workerID != "" {
+			if err := txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+				return nil, err
+			}
+		} else if job != nil {
+			if err := txReq.MarkFailedJobFinalized(ctx, job.ID, job.LeaseEpoch, at); err != nil {
+				return nil, err
+			}
+		}
+		return evs, nil
 	})
 	if err != nil {
 		log.Printf("group: red-team finish %s: %v", check.ID, err)
@@ -387,6 +427,8 @@ func rtBody(status, independence string, report *schema.RedTeamReport, issues []
 				fmt.Fprintf(&b, "\n- [%s] %s", is.Code, is.Message)
 			}
 		}
+	case RTSuperseded:
+		b.WriteString("红队检查已因需求状态变化而作废。")
 	default:
 		fmt.Fprintf(&b, "红队检查失败：%s。可由群主重试。", truncateRunes(errMsg, 200))
 	}
@@ -456,20 +498,26 @@ func (s *Service) RetryRedTeam(ctx context.Context, a Actor, gid, rid string) (*
 // time: its check errors out so a manager can retry it.
 func (s *Service) expireRedTeamJob(ctx context.Context, job *sqlite.GroupJobRecord) error {
 	if job.TargetID == "" {
-		return nil
+		return s.markFailedJobFinalized(ctx, job)
 	}
 	check, err := s.pd().GetCheck(ctx, job.TargetID)
+	if errors.Is(err, sqlite.ErrRedTeamCheckNotFound) {
+		return s.markFailedJobFinalized(ctx, job)
+	}
 	if err != nil {
-		return nil
+		return err
 	}
 	if check.Status != RTQueued && check.Status != RTRunning {
-		return nil
+		return s.markFailedJobFinalized(ctx, job)
 	}
 	req, err := s.reqRepo.GetRequirement(ctx, job.RequirementID)
-	if err != nil {
-		return nil
+	if errors.Is(err, sqlite.ErrRequirementNotFound) {
+		return s.markFailedJobFinalized(ctx, job)
 	}
-	return s.rtFinish(ctx, check, req, RTError, "", nil, nil, FailReviewJobExhausted, nil)
+	if err != nil {
+		return err
+	}
+	return s.rtFinish(ctx, check, req, RTError, "", nil, nil, FailReviewJobExhausted, "", job, nil)
 }
 
 // redTeamFeedback renders a flagged check for the next revision prompt.

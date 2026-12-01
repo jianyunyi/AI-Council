@@ -2,10 +2,11 @@ package council
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/aicouncil/aicouncil/internal/app/aimodel"
 	"github.com/aicouncil/aicouncil/internal/app/group"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/provider"
@@ -27,12 +28,56 @@ import (
 // invents a parallel mechanism.
 type groupProviderAdapter struct{ a *API }
 
+func modelProviderRequest(ctx context.Context, view *aimodel.View, providerName string, req group.InvokeRequest, messages []provider.Message) (context.Context, context.CancelFunc, provider.Request, error) {
+	result := provider.Request{Model: view.Model, Messages: messages, Temperature: req.Temperature}
+	if err := aimodel.ValidateDefaultParams(view.DefaultParams); err != nil {
+		return ctx, func() {}, provider.Request{}, fmt.Errorf("stored AI model parameters: %w", err)
+	}
+	number := func(key string) (float64, bool) {
+		value, ok := view.DefaultParams[key]
+		if !ok {
+			return 0, false
+		}
+		return value.(float64), true
+	}
+	// InvokeRequest.Temperature is the pipeline fallback (currently 0.2).
+	// A configured model default wins, including an explicitly configured zero.
+	if temperature, ok := number("temperature"); ok {
+		result.Temperature = temperature
+		result.TemperatureSet = true
+	}
+	if maxTokens, ok := number("max_output_tokens"); ok {
+		result.MaxOutputTokens = int64(maxTokens)
+	}
+	timeout := time.Duration(0)
+	if timeoutMS, ok := number("timeout_ms"); ok {
+		timeout = time.Duration(timeoutMS) * time.Millisecond
+	}
+	if effort, ok := view.DefaultParams["reasoning_effort"]; ok {
+		value := effort.(string)
+		if providerName != "openai" {
+			return ctx, func() {}, provider.Request{}, &provider.UnsupportedCapabilityError{Provider: providerName, Capability: "reasoning_effort"}
+		}
+		result.ReasoningEffort = value
+	}
+	if providerName == "magpie" && result.MaxOutputTokens > 0 {
+		// Magpie's local contract does not establish support for Responses output
+		// limits; do not silently claim a model default took effect.
+		return ctx, func() {}, provider.Request{}, &provider.UnsupportedCapabilityError{Provider: providerName, Capability: "max_output_tokens"}
+	}
+	if timeout > 0 {
+		callCtx, cancel := context.WithTimeout(ctx, timeout)
+		return callCtx, cancel, result, nil
+	}
+	return ctx, func() {}, result, nil
+}
+
 func (ad groupProviderAdapter) Generate(ctx context.Context, req group.InvokeRequest) (group.InvokeResult, error) {
 	a := ad.a
 	if a.aiModels == nil || a.db == nil {
 		return group.InvokeResult{}, errors.New("ai model registry is not available on this server")
 	}
-	view, err := a.aiModels.Get(ctx, req.AIModelID)
+	view, err := a.aiModels.Get(ctx, req.AIModelID, aimodel.OwnerScope(group.AIModelOwnerID(req.OwnerID)))
 	if err != nil {
 		return group.InvokeResult{}, fmt.Errorf("resolve ai model %s: %w", req.AIModelID, err)
 	}
@@ -40,7 +85,7 @@ func (ad groupProviderAdapter) Generate(ctx context.Context, req group.InvokeReq
 		return group.InvokeResult{}, errors.New("provider keys are not configured on this server (PROVIDER_KEY_ENCRYPTION_KEY is unset)")
 	}
 	var profile sqlite.ProviderProfileRecord
-	if err := a.db.WithContext(ctx).Where("id = ?", view.ProviderProfileID).First(&profile).Error; err != nil {
+	if err := a.db.WithContext(ctx).Where("id = ? AND owner_user_id = ?", view.ProviderProfileID, group.AIModelOwnerID(req.OwnerID)).First(&profile).Error; err != nil {
 		return group.InvokeResult{}, fmt.Errorf("load provider profile %s: %w", view.ProviderProfileID, err)
 	}
 	secret, err := a.providerKeys.Secret(ctx, profile.OwnerUserID, profile.ID)
@@ -66,16 +111,29 @@ func (ad groupProviderAdapter) Generate(ctx context.Context, req group.InvokeReq
 	for _, m := range req.Messages {
 		msgs = append(msgs, provider.Message{Role: m.Role, Content: m.Content})
 	}
-	preq := provider.Request{Model: view.Model, Messages: msgs, Temperature: req.Temperature}
+	callCtx, cancel, preq, err := modelProviderRequest(ctx, view, profile.Provider, req, msgs)
+	defer cancel()
+	if err != nil {
+		return group.InvokeResult{}, err
+	}
 	if req.JSONMode {
-		// The council engine embeds an example-struct schema the same way
-		// (json.Marshal of the empty struct); providers that support
-		// structured output use it, the rest rely on the prompt.
-		if schemaJSON, err := json.Marshal(schema.ExecutionPlan{}); err == nil {
-			preq.JSONSchema = schemaJSON
+		switch req.Purpose {
+		case "", group.PurposePropose, group.PurposeProposeRepair:
+			// Empty purpose preserves the original direct-adapter plan contract.
+			// Service invocations always provide an explicit purpose.
+			preq.JSONSchema = schema.ExecutionPlanV1JSONSchema()
+			preq.JSONSchemaName = schema.ExecutionPlanV1SchemaName
+		case group.PurposeReview:
+			preq.JSONSchema = schema.GroupReviewV1JSONSchema()
+			preq.JSONSchemaName = schema.GroupReviewV1SchemaName
+		case group.PurposeResult:
+			preq.JSONSchema = schema.GroupResultV1JSONSchema()
+			preq.JSONSchemaName = schema.GroupResultV1SchemaName
+		default:
+			return group.InvokeResult{}, fmt.Errorf("unsupported group JSON invocation purpose %q", req.Purpose)
 		}
 	}
-	resp, err := p.Generate(ctx, preq)
+	resp, err := p.Generate(callCtx, preq)
 	if err != nil {
 		return group.InvokeResult{}, err
 	}
@@ -102,7 +160,7 @@ func (ad groupProviderAdapter) GenerateForProfile(ctx context.Context, profileID
 		return group.InvokeResult{}, errors.New("provider keys are not configured on this server (PROVIDER_KEY_ENCRYPTION_KEY is unset)")
 	}
 	var profile sqlite.ProviderProfileRecord
-	if err := a.db.WithContext(ctx).Where("id = ?", profileID).First(&profile).Error; err != nil {
+	if err := a.db.WithContext(ctx).Where("id = ? AND owner_user_id = ?", profileID, group.AIModelOwnerID(req.OwnerID)).First(&profile).Error; err != nil {
 		return group.InvokeResult{}, fmt.Errorf("load provider profile %s: %w", profileID, err)
 	}
 	secret, err := a.providerKeys.Secret(ctx, profile.OwnerUserID, profile.ID)
@@ -130,11 +188,8 @@ func (ad groupProviderAdapter) GenerateForProfile(ctx context.Context, profileID
 	}
 	preq := provider.Request{Model: model, Messages: msgs, Temperature: req.Temperature}
 	if req.JSONMode {
-		// Approximate schema hint, as in Generate; the group service
-		// parses red-team output tolerantly (extractJSONObject).
-		if schemaJSON, err := json.Marshal(schema.RedTeamReport{}); err == nil {
-			preq.JSONSchema = schemaJSON
-		}
+		preq.JSONSchema = schema.RedTeamReportV1JSONSchema()
+		preq.JSONSchemaName = schema.RedTeamReportV1SchemaName
 	}
 	resp, err := p.Generate(ctx, preq)
 	if err != nil {

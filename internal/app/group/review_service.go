@@ -49,6 +49,25 @@ func (s *Service) reviewCommit(ctx context.Context, gid string, fn func(tx *sqli
 	return nil
 }
 
+func (s *Service) reviewCommitWithLease(ctx context.Context, gid, workerID string, job *sqlite.GroupJobRecord, complete bool, fn func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error)) error {
+	return s.reviewCommit(ctx, gid, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return nil, err
+		}
+		evs, err := fn(tx, at)
+		if err != nil {
+			return nil, err
+		}
+		if complete {
+			if err := txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+				return nil, err
+			}
+		}
+		return evs, nil
+	})
+}
+
 // rvAppendEvent allocates ONE event seq inside tx and appends the event.
 func rvAppendEvent(ctx context.Context, tx *sqlite.GroupRepo, gid, typ string, data any, at time.Time) (Event, error) {
 	_, evSeq, err := tx.NextSeqs(ctx, gid, false, at)
@@ -1004,16 +1023,21 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 		return s.completeJob(ctx, workerID, job) // cancelled / superseded meanwhile
 	}
 	if dec.Status == DecisionPending {
-		ok, err := s.reviewRepo().TransitionDecision(ctx, dec.ID, []string{DecisionPending},
-			map[string]any{"status": DecisionRunning, "updated_at": s.now()})
+		marked := false
+		err := s.reviewCommitWithLease(ctx, job.GroupID, workerID, job, false, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+			ok, err := sqlite.NewReviewRepo(tx.DB()).TransitionDecision(ctx, dec.ID, []string{DecisionPending},
+				map[string]any{"status": DecisionRunning, "updated_at": at})
+			marked = ok
+			return nil, err
+		})
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !marked {
 			return s.completeJob(ctx, workerID, job) // another worker owns it
 		}
 	}
-	info, err := s.models.GetAIModel(ctx, dec.ReviewerAIModel)
+	info, err := s.groupAIModel(ctx, req.GroupID, dec.ReviewerAIModel)
 	if err != nil || info.Status != "active" {
 		return s.failReviewDecision(ctx, workerID, job, dec, FailReviewerModelGone)
 	}
@@ -1063,12 +1087,15 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 	if invErr != nil {
 		// Same retry discipline as proposals: requeue with backoff;
 		// attempts exhausted -> the decision errors out.
-		state, err := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, s.now(), jobBackoff(job.Attempts), invErr)
+		state, err := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, job.LeaseEpoch, s.now(), jobBackoff(job.Attempts), invErr)
 		if err != nil {
+			if errors.Is(err, sqlite.ErrJobLeaseLost) {
+				return nil
+			}
 			return err
 		}
 		if state == "failed" {
-			return s.failReviewDecisionOnly(ctx, dec, FailProviderError)
+			return s.failReviewDecisionOnly(ctx, job, dec, FailProviderError)
 		}
 		return nil
 	}
@@ -1076,7 +1103,7 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 	if !ok {
 		return s.failReviewDecision(ctx, workerID, job, dec, FailReviewInvalidReply)
 	}
-	err = s.reviewCommit(ctx, job.GroupID, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+	err = s.reviewCommitWithLease(ctx, job.GroupID, workerID, job, true, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
 		txRev := sqlite.NewReviewRepo(tx.DB())
 		okT, err := txRev.TransitionDecision(ctx, dec.ID, []string{DecisionPending, DecisionRunning}, map[string]any{
 			"status": DecisionDecided, "verdict": verdict,
@@ -1111,51 +1138,69 @@ func (s *Service) runReviewJob(ctx context.Context, workerID string, job *sqlite
 	if err != nil {
 		return err
 	}
-	return s.completeJob(ctx, workerID, job)
+	job.State = "done"
+	return nil
 }
 
 // failReviewDecision marks a decision errored (terminal for the job),
 // closes the round if it was the last outstanding decision, and
 // completes the job.
 func (s *Service) failReviewDecision(ctx context.Context, workerID string, job *sqlite.GroupJobRecord, dec *sqlite.ReviewDecisionRecord, code string) error {
-	if err := s.failReviewDecisionOnly(ctx, dec, code); err != nil {
-		return err
-	}
-	return s.completeJob(ctx, workerID, job)
+	return s.reviewCommitWithLease(ctx, job.GroupID, workerID, job, true, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+		return s.failReviewDecisionTx(ctx, tx, at, dec, code)
+	})
 }
 
-func (s *Service) failReviewDecisionOnly(ctx context.Context, dec *sqlite.ReviewDecisionRecord, code string) error {
+func (s *Service) failReviewDecisionOnly(ctx context.Context, job *sqlite.GroupJobRecord, dec *sqlite.ReviewDecisionRecord, code string) error {
 	return s.reviewCommit(ctx, dec.GroupID, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
-		txRev := sqlite.NewReviewRepo(tx.DB())
-		ok, err := txRev.TransitionDecision(ctx, dec.ID, []string{DecisionPending, DecisionRunning}, map[string]any{
-			"status": DecisionError, "error": code, "updated_at": at,
-		})
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if err := txReq.AssertJobEpochState(ctx, job.ID, job.LeaseEpoch, "failed"); err != nil {
+			return nil, err
+		}
+		evs, err := s.failReviewDecisionTx(ctx, tx, at, dec, code)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, nil
+		if err := txReq.MarkFailedJobFinalized(ctx, job.ID, job.LeaseEpoch, at); err != nil {
+			return nil, err
 		}
-		round, err := txRev.GetRound(ctx, dec.RoundID)
-		if err != nil || round.Status != RoundOpen {
-			return nil, nil
-		}
-		return s.rvMaybeCloseTx(ctx, tx, round, "system", at)
+		return evs, nil
 	})
+}
+
+func (s *Service) failReviewDecisionTx(ctx context.Context, tx *sqlite.GroupRepo, at time.Time, dec *sqlite.ReviewDecisionRecord, code string) ([]Event, error) {
+	txRev := sqlite.NewReviewRepo(tx.DB())
+	ok, err := txRev.TransitionDecision(ctx, dec.ID, []string{DecisionPending, DecisionRunning}, map[string]any{
+		"status": DecisionError, "error": code, "updated_at": at,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	round, err := txRev.GetRound(ctx, dec.RoundID)
+	if err != nil || round.Status != RoundOpen {
+		return nil, nil
+	}
+	return s.rvMaybeCloseTx(ctx, tx, round, "system", at)
 }
 
 // expireReviewJob runs when a review job's lease died for the last
 // time: its decision errors out so the round can still close.
 func (s *Service) expireReviewJob(ctx context.Context, job *sqlite.GroupJobRecord) error {
 	if job.TargetID == "" {
-		return nil
+		return s.markFailedJobFinalized(ctx, job)
 	}
 	dec, err := s.reviewRepo().GetDecision(ctx, job.TargetID)
+	if errors.Is(err, sqlite.ErrReviewNotFound) {
+		return s.markFailedJobFinalized(ctx, job)
+	}
 	if err != nil {
-		return nil
+		return err
 	}
 	if dec.Status != DecisionPending && dec.Status != DecisionRunning {
-		return nil
+		return s.markFailedJobFinalized(ctx, job)
 	}
-	return s.failReviewDecisionOnly(ctx, dec, FailReviewJobExhausted)
+	return s.failReviewDecisionOnly(ctx, job, dec, FailReviewJobExhausted)
 }

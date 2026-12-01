@@ -13,6 +13,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/approval"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/runner/files"
+	"github.com/aicouncil/aicouncil/internal/runner/pathguard"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	"github.com/aicouncil/aicouncil/internal/storage/sqlite"
 	"github.com/stretchr/testify/require"
@@ -31,7 +32,7 @@ func newRegisteredService(t *testing.T, root string, ids ...string) *Service {
 		_, err := svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: rel})
 		require.NoError(t, err)
 	}
-	return svc
+	return svc.WithTrustedSingleUser(true).WithCommandExecutionEnabled(true)
 }
 
 // Rejecting "." keeps a single caller from claiming the entire shared root.
@@ -103,6 +104,7 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 	defer pool.Close()
 	svc, err := NewServiceWithDB(filepath.Join(base), db)
 	require.NoError(t, err)
+	svc.WithTrustedSingleUser(true)
 	for id, path := range map[string]string{"ws-first": "first", "ws-second": "second"} {
 		_, err := svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: path})
 		require.NoError(t, err)
@@ -118,6 +120,7 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 	_, err = svc.DescribeWorkspace(context.Background(), &runnerv1.DescribeWorkspaceRequest{WorkspaceId: "unknown"})
 	require.Equal(t, codes.NotFound, status.Code(err))
 
+	require.NoError(t, svc.Close())
 	svc, err = NewServiceWithDB(base, db)
 	require.NoError(t, err)
 	registered, err := svc.DescribeWorkspace(context.Background(), &runnerv1.DescribeWorkspaceRequest{WorkspaceId: "ws-first"})
@@ -127,9 +130,13 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 
 func TestRunnerRejectsUnknownWorkspaceForContextAndExecution(t *testing.T) {
 	svc := newRegisteredService(t, t.TempDir(), "known")
+	signer := testApprovalSigner(t)
+	svc.WithSigner(signer)
 	_, err := svc.ReadWorkspaceContext(context.Background(), &runnerv1.ReadWorkspaceContextRequest{WorkspaceId: "unknown"})
 	require.Equal(t, codes.NotFound, status.Code(err))
-	_, err = svc.ExecuteApprovedPlan(context.Background(), &runnerv1.ExecuteApprovedPlanRequest{RequestId: "unknown-run", RunId: "run", WorkspaceId: "unknown"})
+	req := &runnerv1.ExecuteApprovedPlanRequest{RequestId: "unknown-run", RunId: "run", WorkspaceId: "unknown"}
+	signExecuteRequest(t, signer, req, schema.ExecutionPlan{})
+	_, err = svc.ExecuteApprovedPlan(context.Background(), req)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -195,12 +202,8 @@ func TestExecuteApprovedPlanReportsRollbackFailure(t *testing.T) {
 	root := t.TempDir()
 	root, err := filepath.EvalSymlinks(root)
 	require.NoError(t, err)
-	svc := newRegisteredService(t, root)
-	// Legacy binding: workspaces registered before the "." ban could point at
-	// the runner root itself. Such records still resolve, and the shared
-	// runtime (with its injectable transaction factory) serves them.
-	require.NoError(t, svc.registry.db.Create(&sqlite.RunnerWorkspaceRecord{WorkspaceID: "ws-rollback-failure", CanonicalRoot: root, CreatedAt: time.Now()}).Error)
-	svc.newTransaction = func() transaction { return restoreFailingTransaction{} }
+	svc := newRegisteredService(t, root, "ws-rollback-failure")
+	svc.newTransaction = func(*pathguard.Guard) transaction { return restoreFailingTransaction{} }
 	signer := testApprovalSigner(t)
 	svc = svc.WithSigner(signer)
 
@@ -301,6 +304,7 @@ func TestReadWorkspaceContextMapsExpiredContextToDeadlineExceeded(t *testing.T) 
 	_, err := svc.ReadWorkspaceContext(ctx, &runnerv1.ReadWorkspaceContextRequest{WorkspaceId: "ws-deadline"})
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }
+
 // A signed, approved plan executes once; replaying the same nonce with a new
 // request_id is rejected as a consumed approval.
 func TestExecuteApprovedPlanRejectsReplayedNonce(t *testing.T) {
@@ -313,6 +317,7 @@ func TestExecuteApprovedPlanRejectsReplayedNonce(t *testing.T) {
 	t.Cleanup(func() { _ = pool.Close() })
 	svc, err := NewServiceWithDB(root, db)
 	require.NoError(t, err)
+	svc.WithTrustedSingleUser(true)
 	key := make([]byte, 32)
 	signer, err := approval.NewSigner(key)
 	require.NoError(t, err)

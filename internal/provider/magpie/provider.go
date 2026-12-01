@@ -1,6 +1,7 @@
 package magpie
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 
@@ -38,5 +39,15 @@ func New(cfg Config) *Provider {
 func (p *Provider) Name() string { return "magpie" }
 
 func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider.Response, error) {
+	if req.MaxOutputTokens != 0 {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "max_output_tokens"}
+	}
+	// Magpie's integration docs list Responses and say reasoning is translated
+	// through each API's native field (reasoning.effort for Responses). They do
+	// not establish support for text.format JSON Schema options, so reject those
+	// explicitly rather than assuming every OpenAI-compatible gateway supports it.
+	if len(bytes.TrimSpace(req.JSONSchema)) != 0 {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "json_schema"}
+	}
 	return p.inner.Generate(ctx, req)
 }

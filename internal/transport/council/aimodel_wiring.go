@@ -22,9 +22,13 @@ import (
 
 type profileLookupAdapter struct{ db *gorm.DB }
 
-func (p profileLookupAdapter) GetProfile(ctx context.Context, id string) (aimodel.ProfileInfo, error) {
+func (p profileLookupAdapter) GetProfile(ctx context.Context, id string, scope aimodel.AccessScope) (aimodel.ProfileInfo, error) {
 	var rec sqlite.ProviderProfileRecord
-	err := p.db.WithContext(ctx).Where("id = ?", id).First(&rec).Error
+	q := p.db.WithContext(ctx).Where("id = ?", id)
+	if !scope.IsGlobalAdmin() {
+		q = q.Where("owner_user_id = ?", scope.OwnerID())
+	}
+	err := q.First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return aimodel.ProfileInfo{}, aimodel.ErrProfileNotFound
 	}
@@ -42,9 +46,13 @@ func (p profileLookupAdapter) GetProfile(ctx context.Context, id string) (aimode
 
 type modelListerAdapter struct{ db *gorm.DB }
 
-func (m modelListerAdapter) ListModels(ctx context.Context, profileID string) ([]string, error) {
+func (m modelListerAdapter) ListModels(ctx context.Context, profileID string, scope aimodel.AccessScope) ([]string, error) {
 	var rec sqlite.ProviderProfileRecord
-	err := m.db.WithContext(ctx).Where("id = ?", profileID).First(&rec).Error
+	q := m.db.WithContext(ctx).Where("id = ?", profileID)
+	if !scope.IsGlobalAdmin() {
+		q = q.Where("owner_user_id = ?", scope.OwnerID())
+	}
+	err := q.First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, aimodel.ErrProfileNotFound
 	}
@@ -121,9 +129,6 @@ func (w *aiModelWorkspaceAdapter) EnsureRunnerWorkspace(ctx context.Context, wor
 	if err := a.db.WithContext(ctx).Where("id = ?", workspaceID).First(&rec).Error; err != nil {
 		return "", err
 	}
-	if rec.CanonicalRoot != "" {
-		return workspaceID, nil // already registered: idempotent
-	}
 	registrar, ok := a.runnerClient.(workspaceRegistrar)
 	if !ok {
 		return "", errors.New("runner unavailable")
@@ -132,8 +137,8 @@ func (w *aiModelWorkspaceAdapter) EnsureRunnerWorkspace(ctx context.Context, wor
 	if err != nil {
 		return "", err
 	}
-	if registered == nil {
-		return "", errors.New("runner returned no registration")
+	if err := validateWorkspaceRegistration(registered, rec.CanonicalRoot); err != nil {
+		return "", err
 	}
 	if err := a.db.WithContext(ctx).Model(&sqlite.WorkspaceRecord{}).Where("id = ?", workspaceID).Updates(map[string]any{
 		"canonical_root": registered.Root, "is_git": registered.IsGit, "dirty": registered.Dirty,

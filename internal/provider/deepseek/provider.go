@@ -1,6 +1,7 @@
 package deepseek
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 
@@ -44,12 +45,21 @@ type response struct {
 }
 
 func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider.Response, error) {
+	if len(bytes.TrimSpace(req.JSONSchema)) > 0 {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "json_schema"}
+	}
+	if req.ReasoningEffort != "" {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "reasoning_effort"}
+	}
 	model := req.Model
 	if model == "" {
 		model = p.model
 	}
 	payload := map[string]any{"model": model, "messages": req.Messages, "response_format": map[string]string{"type": "json_object"}}
-	if req.Temperature != 0 {
+	if req.MaxOutputTokens > 0 {
+		payload["max_tokens"] = req.MaxOutputTokens
+	}
+	if req.TemperatureSet || req.Temperature != 0 {
 		payload["temperature"] = req.Temperature
 	}
 	var out response

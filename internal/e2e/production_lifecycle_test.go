@@ -30,9 +30,8 @@ import (
 func TestProductionLifecycle(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	workspaceRoot := filepath.Join(root, "workspace")
-	require.NoError(t, os.Mkdir(workspaceRoot, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(workspaceRoot, "message.txt"), []byte("before\n"), 0o600))
+	runnerRoot := filepath.Join(root, "runner-workspaces")
+	require.NoError(t, os.MkdirAll(runnerRoot, 0o700))
 
 	councilDB, err := sqlite.Open(filepath.Join(root, "council.sqlite"))
 	require.NoError(t, err)
@@ -47,11 +46,13 @@ func TestProductionLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = runnerSQL.Close() })
 
-	runner, err := runnergrpc.NewServiceWithDB(root, runnerDB)
+	runner, err := runnergrpc.NewServiceWithDB(runnerRoot, runnerDB)
 	require.NoError(t, err)
 	signer, err := approval.NewSigner(make([]byte, 32))
 	require.NoError(t, err)
-	runner = runner.WithSigner(signer)
+	// This success-path fixture explicitly selects the trusted local
+	// single-user exception; shared Runner mode is covered by fail-closed tests.
+	runner = runner.WithSigner(signer).WithTrustedSingleUser(true).WithCommandExecutionEnabled(true)
 	runnerConn, stopRunner := startProductionRunner(t, runner, "runner-e2e-token")
 
 	before := sha256.Sum256([]byte("before\n"))
@@ -98,6 +99,13 @@ func TestProductionLifecycle(t *testing.T) {
 		require.NoError(t, auth.CreateUser(ctx, user.subject, user.token))
 		require.NoError(t, auth.GrantRole(ctx, user.subject, "workspace-member"))
 	}
+	ownerIdentity, err := auth.Authenticate(ctx, "owner-e2e-token")
+	require.NoError(t, err)
+	runnerPath, ok := transport.UserWorkspaceRunnerPath(ownerIdentity.UserID, "workspace")
+	require.True(t, ok)
+	workspaceRoot := filepath.Join(runnerRoot, filepath.FromSlash(runnerPath))
+	require.NoError(t, os.MkdirAll(workspaceRoot, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(workspaceRoot, "message.txt"), []byte("before\n"), 0o600))
 
 	api := transport.NewPersistentAPI(councilDB).
 		WithRunnerClient(runnerv1.NewWorkspaceRunnerClient(runnerConn)).
@@ -149,8 +157,14 @@ func TestProductionLifecycle(t *testing.T) {
 	require.Equal(t, "runner.verification", e2eData(t, artifact)["type"])
 	require.Equal(t, http.StatusNotFound, e2eCallAs(t, api, auth, "outsider-e2e-token", http.MethodGet, "/api/v1/tasks/"+taskID+"/artifacts/"+artifactID, "").Code)
 
-	request := productionExecutionRequest(taskID, workspaceID, approvalHash, plan)
+	// Recovery reuses the original internal credential, never the UI hash.
+	var persisted sqlite.TaskRecord
+	require.NoError(t, councilDB.First(&persisted, "id = ?", taskID).Error)
+	request := productionExecutionRequest(taskID, workspaceID, persisted.ApprovalSignature, plan)
+	request.ExpiresAt = persisted.ApprovalExpiresAt
+	request.Nonce = persisted.ApprovalNonce
 	stopRunner()
+	require.NoError(t, runner.Close())
 	require.NoError(t, runnerSQL.Close())
 
 	restartedDB, err := sqlite.Open(runnerDBPath)
@@ -158,8 +172,9 @@ func TestProductionLifecycle(t *testing.T) {
 	restartedSQL, err := restartedDB.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = restartedSQL.Close() })
-	restartedRunner, err := runnergrpc.NewServiceWithDB(root, restartedDB)
+	restartedRunner, err := runnergrpc.NewServiceWithDB(runnerRoot, restartedDB)
 	require.NoError(t, err)
+	restartedRunner.WithSigner(signer).WithTrustedSingleUser(true)
 	restartedConn, stopRestartedRunner := startProductionRunner(t, restartedRunner, "runner-e2e-token")
 	t.Cleanup(stopRestartedRunner)
 	replayed, err := runnerv1.NewWorkspaceRunnerClient(restartedConn).ExecuteApprovedPlan(ctx, request)

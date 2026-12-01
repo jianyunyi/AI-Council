@@ -17,18 +17,30 @@ type ProfileInfo struct {
 
 var ErrProfileNotFound = errors.New("provider profile not found")
 
-// ProfileLookup resolves a provider profile by ID. In this codebase profiles
-// are stored per owner, but AI models are an admin-enabled registry keyed by
-// profile ID (the enabling actor is recorded as CreatedBy), so the lookup is
-// by ID alone.
+// AccessScope is the ownership boundary for registry operations. The zero value
+// scopes to ownerless legacy records; only GlobalAdminScope permits all owners.
+type AccessScope struct {
+	ownerID     string
+	globalAdmin bool
+}
+
+func OwnerScope(ownerID string) AccessScope { return AccessScope{ownerID: ownerID} }
+
+// GlobalAdminScope is reserved for callers that explicitly authorized admin:*.
+func GlobalAdminScope() AccessScope { return AccessScope{globalAdmin: true} }
+
+func (s AccessScope) OwnerID() string     { return s.ownerID }
+func (s AccessScope) IsGlobalAdmin() bool { return s.globalAdmin }
+
+// ProfileLookup resolves a provider profile within an explicit ownership scope.
 type ProfileLookup interface {
-	GetProfile(ctx context.Context, id string) (ProfileInfo, error)
+	GetProfile(ctx context.Context, id string, scope AccessScope) (ProfileInfo, error)
 }
 
 // ModelLister returns the models a profile can serve. May be nil, in which
 // case created models carry a model_unverified warning.
 type ModelLister interface {
-	ListModels(ctx context.Context, profileID string) ([]string, error)
+	ListModels(ctx context.Context, profileID string, scope AccessScope) ([]string, error)
 }
 
 // WorkspaceProvisioner creates and archives workspaces on behalf of the

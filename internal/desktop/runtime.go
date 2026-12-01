@@ -133,6 +133,22 @@ func NewRuntime(options RuntimeOptions) *Runtime {
 	}
 }
 
+func (r *Runtime) runnerArguments(httpAddress, grpcAddress string) []string {
+	args := []string{
+		"--trusted-single-user",
+		"--listen", httpAddress,
+		"--grpc-listen", grpcAddress,
+		"--workspace-root", r.options.WorkspaceRoot,
+		"--db", filepath.Join(r.options.Config.DataDir, "runner.db"),
+		"--tls-cert", r.options.TLSCert,
+		"--tls-key", r.options.TLSKey,
+	}
+	if r.options.Config.AllowCommandExecution {
+		args = append(args, "--allow-command-execution")
+	}
+	return args
+}
+
 func (r *Runtime) Start(ctx context.Context) error {
 	r.mu.Lock()
 	if r.status.State != StateStopped {
@@ -177,14 +193,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return r.failStart("create council log")
 	}
 
-	runnerArgs := []string{
-		"--listen", runnerHTTP,
-		"--grpc-listen", runnerGRPC,
-		"--workspace-root", r.options.WorkspaceRoot,
-		"--db", filepath.Join(r.options.Config.DataDir, "runner.db"),
-		"--tls-cert", r.options.TLSCert,
-		"--tls-key", r.options.TLSKey,
-	}
+	runnerArgs := r.runnerArguments(runnerHTTP, runnerGRPC)
 	councilArgs := []string{
 		"--listen", councilHTTP,
 		"--db", filepath.Join(r.options.Config.DataDir, "council.db"),

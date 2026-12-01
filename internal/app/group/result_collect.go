@@ -100,45 +100,74 @@ func (s *Service) runResultJob(ctx context.Context, workerID string, job *sqlite
 	if err != nil {
 		return err
 	}
+	failedFinalizer := false
 	if sub.Status == SubCollecting {
-		if err := s.rsCopyUp(ctx, g, req, sub); err != nil {
-			state, ferr := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, s.now(), jobBackoff(job.Attempts), err)
+		if err := s.rsCopyUp(ctx, g, req, sub, workerID, job, false); err != nil {
+			state, ferr := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, job.LeaseEpoch, s.now(), jobBackoff(job.Attempts), err)
 			if ferr != nil {
+				if errors.Is(ferr, sqlite.ErrJobLeaseLost) {
+					return nil
+				}
 				return ferr
 			}
 			if state != "failed" {
 				return nil // re-queued; the next attempt resumes the copy-up
 			}
+			failedFinalizer = true
 			log.Printf("group: result copy-up %s gave up: %v", sub.ID, err)
 		}
-		if _, err := rr.TransitionSubmission(ctx, sub.ID, []string{SubCollecting}, map[string]any{"status": SubSummarizing}); err != nil {
-			return err
+		if !failedFinalizer {
+			if err := s.rsTransitionSubmission(ctx, job, workerID, false, sub.ID, []string{SubCollecting}, map[string]any{"status": SubSummarizing}); err != nil {
+				if errors.Is(err, sqlite.ErrJobLeaseLost) {
+					return nil
+				}
+				if errors.Is(err, errResultStale) {
+					return s.completeJob(ctx, workerID, job)
+				}
+				return err
+			}
+			sub.Status = SubSummarizing
 		}
-		sub.Status = SubSummarizing
 	}
 	arts, err := rr.ListArtifactsForSubmission(ctx, sub.ID)
 	if err != nil {
 		return err
 	}
-	summary, report, source, invID, err := s.rsSummarize(ctx, job, g, req, sub, arts)
-	if err != nil {
-		state, ferr := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, s.now(), jobBackoff(job.Attempts), err)
-		if ferr != nil {
-			return ferr
+	var summary, source, invID string
+	var report []AcceptanceReportItem
+	if failedFinalizer {
+		summary, source = rsFactsSummary(req, sub, arts), "facts"
+	} else {
+		summary, report, source, invID, err = s.rsSummarize(ctx, job, g, req, sub, arts)
+		if err != nil {
+			state, ferr := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, job.LeaseEpoch, s.now(), jobBackoff(job.Attempts), err)
+			if ferr != nil {
+				if errors.Is(ferr, sqlite.ErrJobLeaseLost) {
+					return nil
+				}
+				return ferr
+			}
+			if state != "failed" {
+				return nil // re-queued; retry the model
+			}
+			failedFinalizer = true
+			// Attempts exhausted: the submission still lands, facts only.
+			summary, report, source, invID = rsFactsSummary(req, sub, arts), nil, "facts", ""
 		}
-		if state != "failed" {
-			return nil // re-queued; retry the model
-		}
-		// Attempts exhausted: the submission still lands, facts only.
-		summary, report, source, invID = rsFactsSummary(req, sub, arts), nil, "facts", ""
 	}
-	if err := s.rsCommit(ctx, req, sub, arts, summary, report, source, invID); err != nil {
+	if err := s.rsCommit(ctx, req, sub, arts, summary, report, source, invID, workerID, job, failedFinalizer); err != nil {
 		if errors.Is(err, errResultStale) {
+			if failedFinalizer {
+				return nil
+			}
 			return s.completeJob(ctx, workerID, job)
+		}
+		if errors.Is(err, sqlite.ErrJobLeaseLost) {
+			return nil
 		}
 		return err
 	}
-	return s.completeJob(ctx, workerID, job)
+	return nil
 }
 
 // expireResultJob runs when a result job's lease died for the last
@@ -147,36 +176,52 @@ func (s *Service) runResultJob(ctx context.Context, workerID string, job *sqlite
 func (s *Service) expireResultJob(ctx context.Context, job *sqlite.GroupJobRecord) error {
 	rr := s.results()
 	sub, err := rr.GetSubmission(ctx, job.TargetID)
-	if err != nil || sub.Status == SubSubmitted {
-		return nil
+	if errors.Is(err, sqlite.ErrSubmissionNotFound) {
+		return s.markFailedJobFinalized(ctx, job)
+	}
+	if err != nil {
+		return err
+	}
+	if sub.Status == SubSubmitted {
+		return s.markFailedJobFinalized(ctx, job)
 	}
 	req, err := s.reqRepo.GetRequirement(ctx, sub.RequirementID)
+	if errors.Is(err, sqlite.ErrRequirementNotFound) {
+		return s.markFailedJobFinalized(ctx, job)
+	}
 	if err != nil {
-		return nil
+		return err
 	}
 	if req.State != ReqExecuted && req.State != ReqExecutionFailed {
-		return nil
+		return s.markFailedJobFinalized(ctx, job)
 	}
 	g, err := s.repo.GetGroup(ctx, sub.GroupID)
 	if err != nil {
-		return nil
+		return err
 	}
 	if sub.Status == SubCollecting {
-		_ = s.rsCopyUp(ctx, g, req, sub) // best effort; what made it is what we submit
-		if _, err := rr.TransitionSubmission(ctx, sub.ID, []string{SubCollecting}, map[string]any{"status": SubSummarizing}); err == nil {
-			sub.Status = SubSummarizing
+		if err := s.rsCopyUp(ctx, g, req, sub, "", job, true); err != nil {
+			log.Printf("group: expired result copy-up %s incomplete: %v", sub.ID, err)
 		}
+		if err := s.rsTransitionSubmission(ctx, job, "", true, sub.ID, []string{SubCollecting}, map[string]any{"status": SubSummarizing}); err != nil {
+			if errors.Is(err, sqlite.ErrJobLeaseLost) {
+				return nil
+			}
+			return err
+		}
+		sub.Status = SubSummarizing
 	}
 	arts, err := rr.ListArtifactsForSubmission(ctx, sub.ID)
 	if err != nil {
-		return nil
+		return err
 	}
-	return s.rsCommit(ctx, req, sub, arts, rsFactsSummary(req, sub, arts), nil, "facts", "")
+	return s.rsCommit(ctx, req, sub, arts, rsFactsSummary(req, sub, arts), nil, "facts", "", "", job, true)
 }
 
 // rsCopyUp copies allowed artifacts of THIS push-down's task into the group's shared
-// workspace. The manifest row is written before and after, so retries never double-copy.
-func (s *Service) rsCopyUp(ctx context.Context, g *sqlite.ChatGroupRecord, req *sqlite.GroupRequirementRecord, sub *sqlite.ResultSubmissionRecord) error {
+// workspace. External copies happen before the lease-guarded manifest transaction and
+// can only be best-effort deleted if the fence is lost in that gap.
+func (s *Service) rsCopyUp(ctx context.Context, g *sqlite.ChatGroupRecord, req *sqlite.GroupRequirementRecord, sub *sqlite.ResultSubmissionRecord, workerID string, job *sqlite.GroupJobRecord, failedFinalizer bool) error {
 	if sub.TaskID == "" {
 		return nil // not executed: nothing to copy
 	}
@@ -190,9 +235,11 @@ func (s *Service) rsCopyUp(ctx context.Context, g *sqlite.ChatGroupRecord, req *
 	}
 	rr := s.results()
 	for _, m := range metas {
-		if existing, err := rr.FindArtifact(ctx, sub.ID, m.ID); err != nil {
+		existing, err := rr.FindArtifact(ctx, sub.ID, m.ID)
+		if err != nil {
 			return err
-		} else if existing != nil && existing.Status != "error" {
+		}
+		if existing != nil && existing.Status != "error" {
 			continue
 		}
 		if m.TaskID != sub.TaskID || m.WorkspaceID != pdRec.ModelWorkspaceID {
@@ -217,14 +264,70 @@ func (s *Service) rsCopyUp(ctx context.Context, g *sqlite.ChatGroupRecord, req *
 		default:
 			row.Status, row.CopyRef, row.Detail = s.rsCopyOne(ctx, g.SharedWorkspaceID, m)
 		}
-		if err := rr.CreateArtifact(ctx, row); err != nil {
+		if err := s.rsSaveArtifactWithLease(ctx, job, workerID, failedFinalizer, existing, row); err != nil {
 			if row.CopyRef != "" {
 				_ = s.artifacts.Delete(ctx, row.CopyRef)
 			}
 			return err
 		}
+		if row.Status == "error" {
+			return fmt.Errorf("copy result artifact %s: %s", m.ID, row.Detail)
+		}
 	}
 	return nil
+}
+
+func (s *Service) rsWithJobToken(ctx context.Context, job *sqlite.GroupJobRecord, workerID string, failedFinalizer bool, fn func(*sqlite.GroupRepo, time.Time) error) error {
+	if job == nil || (workerID == "" && !failedFinalizer) {
+		return errors.New("result: missing job token")
+	}
+	return s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
+		at := s.now()
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if failedFinalizer {
+			if err := txReq.AssertJobEpochState(ctx, job.ID, job.LeaseEpoch, "failed"); err != nil {
+				return err
+			}
+		} else if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return err
+		}
+		return fn(tx, at)
+	})
+}
+
+func (s *Service) rsTransitionSubmission(ctx context.Context, job *sqlite.GroupJobRecord, workerID string, failedFinalizer bool, submissionID string, from []string, fields map[string]any) error {
+	return s.rsWithJobToken(ctx, job, workerID, failedFinalizer, func(tx *sqlite.GroupRepo, at time.Time) error {
+		ok, err := sqlite.NewResultRepo(tx.DB()).TransitionSubmission(ctx, submissionID, from, fields)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errResultStale
+		}
+		return nil
+	})
+}
+
+func (s *Service) rsSaveArtifactWithLease(ctx context.Context, job *sqlite.GroupJobRecord, workerID string, failedFinalizer bool, existing, row *sqlite.GroupArtifactRecord) error {
+	return s.rsWithJobToken(ctx, job, workerID, failedFinalizer, func(tx *sqlite.GroupRepo, at time.Time) error {
+		if existing == nil {
+			return sqlite.NewResultRepo(tx.DB()).CreateArtifact(ctx, row)
+		}
+		res := tx.DB().WithContext(ctx).Model(&sqlite.GroupArtifactRecord{}).
+			Where("id = ? AND status = ?", existing.ID, "error").Updates(map[string]any{
+			"name": row.Name, "kind": row.Kind, "media_type": row.MediaType,
+			"size_bytes": row.SizeBytes, "sha256": row.SHA256, "status": row.Status,
+			"copy_ref": row.CopyRef, "detail": row.Detail,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return errResultStale
+		}
+		row.ID = existing.ID
+		return nil
+	})
 }
 
 // rsCopyOne streams source -> hash -> copy, then verifies both digests.
@@ -315,7 +418,7 @@ func (s *Service) rsSummarize(ctx context.Context, job *sqlite.GroupJobRecord, g
 	if len(req.AcceptanceJSON) > 0 {
 		_ = json.Unmarshal(req.AcceptanceJSON, &acc)
 	}
-	info, err := s.models.GetAIModel(ctx, req.AssigneeAIModelID)
+	info, err := s.groupAIModel(ctx, req.GroupID, req.AssigneeAIModelID)
 	if err != nil {
 		return "", nil, "", "", err
 	}
@@ -413,7 +516,10 @@ func resultHash(sub *sqlite.ResultSubmissionRecord, summary string, report []Acc
 // moves the requirement to result_submitted — one transaction, the
 // card's message seq and its event seq from ONE paired allocation.
 func (s *Service) rsCommit(ctx context.Context, req *sqlite.GroupRequirementRecord, sub *sqlite.ResultSubmissionRecord,
-	arts []sqlite.GroupArtifactRecord, summary string, report []AcceptanceReportItem, source, invID string) error {
+	arts []sqlite.GroupArtifactRecord, summary string, report []AcceptanceReportItem, source, invID, workerID string, job *sqlite.GroupJobRecord, failedFinalizer bool) error {
+	if job == nil || (workerID == "" && !failedFinalizer) {
+		return errors.New("result: missing job token")
+	}
 	hash := resultHash(sub, summary, report, arts)
 	repB, _ := json.Marshal(report)
 	authors, _, err := s.authorMap(ctx, req.GroupID)
@@ -421,6 +527,14 @@ func (s *Service) rsCommit(ctx context.Context, req *sqlite.GroupRequirementReco
 		return err
 	}
 	err = s.reviewCommit(ctx, req.GroupID, func(tx *sqlite.GroupRepo, at time.Time) ([]Event, error) {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if failedFinalizer {
+			if err := txReq.AssertJobEpochState(ctx, job.ID, job.LeaseEpoch, "failed"); err != nil {
+				return nil, err
+			}
+		} else if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return nil, err
+		}
 		msgSeq, evSeq, err := tx.NextSeqs(ctx, req.GroupID, true, at) // ONE paired allocation
 		if err != nil {
 			return nil, err
@@ -467,6 +581,13 @@ func (s *Service) rsCommit(ctx context.Context, req *sqlite.GroupRequirementReco
 		ev3, err := rvAppendEvent(ctx, tx, req.GroupID, "result.submitted",
 			map[string]any{"requirement_id": req.ID, "submission_id": sub.ID, "result_hash": hash}, at)
 		if err != nil {
+			return nil, err
+		}
+		if !failedFinalizer {
+			if err := txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+				return nil, err
+			}
+		} else if err := txReq.MarkFailedJobFinalized(ctx, job.ID, job.LeaseEpoch, at); err != nil {
 			return nil, err
 		}
 		return []Event{ev1, ev2, ev3}, nil

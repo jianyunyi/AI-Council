@@ -529,3 +529,154 @@ func TestP7EventsGaplessAndBlind(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewFailureFinalizerRejectsStaleFailedEpoch(t *testing.T) {
+	e := newP7Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	req := e.propose(t, g.ID)
+	ai2 := memberID(t, g, "gpt-y")
+	if _, err := e.svc.StartReview(ctx, alice, g.ID, req.ID, StartReviewInput{ReviewerMemberIDs: []string{ai2}}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := e.revs.GetOpenRound(ctx, req.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := e.revs.FindDecision(ctx, round.ID, ai2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job store.GroupJobRecord
+	if err := e.repo.DB().Where("target_id = ?", dec.ID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := *e.clock
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-old", now, now.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("old claim: claimed = %v, err = %v", claimed, err)
+	}
+	old, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.reqs.FailOrRetryJob(ctx, old.ID, "worker-old", old.LeaseEpoch, now.Add(time.Second), 0, errors.New("handoff")); err != nil {
+		t.Fatal(err)
+	}
+	handoffAt := now.Add(2 * time.Second)
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-new", handoffAt, handoffAt.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("replacement claim: claimed = %v, err = %v", claimed, err)
+	}
+	current, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.repo.DB().Model(&store.GroupJobRecord{}).Where("id = ?", job.ID).Update("max_attempts", current.Attempts).Error; err != nil {
+		t.Fatal(err)
+	}
+	state, err := e.reqs.FailOrRetryJob(ctx, current.ID, "worker-new", current.LeaseEpoch, handoffAt.Add(time.Second), 0, errors.New("exhausted"))
+	if err != nil || state != "failed" {
+		t.Fatalf("exhaust current epoch: state = %q, err = %v", state, err)
+	}
+	if err := e.svc.failReviewDecisionOnly(ctx, old, dec, FailProviderError); err == nil {
+		t.Fatal("older failed epoch unexpectedly finalized the review decision")
+	}
+	stillPending, err := e.revs.GetDecision(ctx, dec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillPending.Status != DecisionPending {
+		t.Fatalf("decision after stale finalizer = %q, want pending", stillPending.Status)
+	}
+	if err := e.svc.requeueExpired(ctx); err != nil {
+		t.Fatalf("recovery scan could not finalize the failed review job: %v", err)
+	}
+	final, err := e.revs.GetDecision(ctx, dec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != DecisionError {
+		t.Fatalf("decision status = %q, want error", final.Status)
+	}
+	finalizedJob, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalizedJob.FinalizedAt == nil || finalizedJob.LeaseEpoch != current.LeaseEpoch {
+		t.Fatalf("recovered job finalization = %+v, want current epoch finalized", finalizedJob)
+	}
+}
+
+func TestWorkerRenewsLeaseDuringLongProviderCall(t *testing.T) {
+	e := newP7Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t, nil)
+	req := e.propose(t, g.ID)
+	ai2 := memberID(t, g, "gpt-y")
+	var clockMu sync.Mutex
+	fakeNow := *e.clock
+	initialNow := fakeNow
+	e.svc.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	setNow := func(at time.Time) {
+		clockMu.Lock()
+		fakeNow = at
+		clockMu.Unlock()
+	}
+	if _, err := e.svc.StartReview(ctx, alice, g.ID, req.ID, StartReviewInput{ReviewerMemberIDs: []string{ai2}}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.svc.claimNext(ctx, "worker-long")
+	if err != nil || job == nil {
+		t.Fatalf("claim review job: job = %+v, err = %v", job, err)
+	}
+	originalExpiry := initialNow.Add(jobLeaseDuration)
+	e.svc.jobLeaseRenewEvery = 10 * time.Millisecond
+	entered, release := make(chan struct{}), make(chan struct{})
+	e.prov.reviewFn = func() (string, error) {
+		close(entered)
+		<-release
+		return `{"verdict":"approve","rationale":"long call"}`, nil
+	}
+	result := make(chan error, 1)
+	go func() { result <- e.svc.runJob(ctx, "worker-long", job) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider call did not start")
+	}
+	setNow(initialNow.Add(time.Minute))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		current, err := e.reqs.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.LeaseExpiresAt != nil && current.LeaseExpiresAt.After(originalExpiry) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lease was not renewed beyond original expiry: %+v", current)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	setNow(initialNow.Add(150 * time.Second)) // past the original lease, before the renewed lease
+	close(release)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("long call failed after successful renewal: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not finish after provider released")
+	}
+	finished, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.State != "done" {
+		t.Fatalf("job state = %q, want done after lease renewal", finished.State)
+	}
+}

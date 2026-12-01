@@ -41,6 +41,10 @@ func (e *Executor) Run(ctx context.Context, spec Spec) (Result, error) {
 		return Result{}, err
 	}
 	cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
+	// Commands are unconfined. cmd.Dir reopens a pathname and does not inherit
+	// the file API's pinned capability; programs can access the entire host
+	// authority of this process. Service permits this only for trusted local
+	// single-user mode with an additional explicit command opt-in.
 	cmd.Dir = workDir
 	cmd.Env = safeEnvironment()
 	stdout, stderr := &limitBuffer{limit: spec.OutputLimit}, &limitBuffer{limit: spec.OutputLimit}

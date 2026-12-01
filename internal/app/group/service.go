@@ -46,16 +46,17 @@ const (
 )
 
 type Service struct {
-	repo     *sqlite.GroupRepo
-	reqRepo  *sqlite.RequirementRepo // P6; nil disables dispatch
-	ws       WorkspaceProvisioner
-	models   AIModelDirectory
-	provider ProviderInvoker // P6; nil disables dispatch
-	users    UserDirectory
-	audit    AuditSink
-	hub      *Hub
-	now      func() time.Time
-	locks    sync.Map // groupID -> *sync.Mutex
+	repo               *sqlite.GroupRepo
+	reqRepo            *sqlite.RequirementRepo // P6; nil disables dispatch
+	ws                 WorkspaceProvisioner
+	models             AIModelDirectory
+	provider           ProviderInvoker // P6; nil disables dispatch
+	users              UserDirectory
+	audit              AuditSink
+	hub                *Hub
+	now                func() time.Time
+	jobLeaseRenewEvery time.Duration
+	locks              sync.Map // groupID -> *sync.Mutex
 
 	// P8 ports; all nil until EnablePushdown (P7 behavior otherwise).
 	redTeamSeats RedTeamSeatSource
@@ -72,7 +73,7 @@ func NewService(repo *sqlite.GroupRepo, reqRepo *sqlite.RequirementRepo, ws Work
 		hub = NewHub(256)
 	}
 	return &Service{repo: repo, reqRepo: reqRepo, ws: ws, models: models, provider: provider, users: users, audit: audit, hub: hub,
-		now: func() time.Time { return time.Now().UTC() }}
+		now: func() time.Time { return time.Now().UTC() }, jobLeaseRenewEvery: jobLeaseDuration / 3}
 }
 
 func (s *Service) Hub() *Hub { return s.hub }
@@ -217,7 +218,7 @@ func (s *Service) describeMember(ctx context.Context, rec *sqlite.ChatGroupMembe
 			v.DisplayName = u.Username
 		}
 	case MemberAI:
-		m, err := s.models.GetAIModel(ctx, rec.AIModelID)
+		m, err := s.groupAIModel(ctx, rec.GroupID, rec.AIModelID)
 		if err != nil && !errors.Is(err, ErrDirectoryNotFound) {
 			return v, err
 		}
@@ -303,7 +304,7 @@ func (s *Service) CreateGroup(ctx context.Context, a Actor, in CreateGroupInput)
 		if mi.MemberType == MemberUser && mi.UserID == a.UserID {
 			continue // creator is added as owner below
 		}
-		rec, err := s.prepareMember(ctx, gid, mi, a.UserID)
+		rec, err := s.prepareMember(ctx, gid, mi, a.UserID, a.UserID)
 		if err != nil {
 			return nil, err
 		}
@@ -553,7 +554,7 @@ type UpdateMemberInput struct {
 
 func validUserRole(r string) bool { return r == RoleOwner || r == RoleOperator || r == RoleViewer }
 
-func (s *Service) prepareMember(ctx context.Context, gid string, in AddMemberInput, addedBy string) (*sqlite.ChatGroupMemberRecord, error) {
+func (s *Service) prepareMember(ctx context.Context, gid string, in AddMemberInput, addedBy, ownerID string) (*sqlite.ChatGroupMemberRecord, error) {
 	rec := &sqlite.ChatGroupMemberRecord{ID: newID("gm_"), GroupID: gid, MemberType: in.MemberType, AddedBy: addedBy, AddedAt: s.now()}
 
 	switch in.MemberType {
@@ -587,7 +588,7 @@ func (s *Service) prepareMember(ctx context.Context, gid string, in AddMemberInp
 		if in.AIModelID == "" {
 			return nil, errAIModelNotFound
 		}
-		info, err := s.models.GetAIModel(ctx, in.AIModelID)
+		info, err := s.models.GetAIModel(ctx, in.AIModelID, ownerID)
 		if err != nil {
 			if errors.Is(err, ErrDirectoryNotFound) {
 				return nil, errAIModelNotFound
@@ -634,7 +635,7 @@ func (s *Service) AddMember(ctx context.Context, a Actor, gid string, in AddMemb
 	if g.Status != StatusActive {
 		return nil, errArchived
 	}
-	rec, err := s.prepareMember(ctx, gid, in, a.UserID)
+	rec, err := s.prepareMember(ctx, gid, in, a.UserID, g.OwnerID)
 	if err != nil {
 		return nil, err
 	}
@@ -870,7 +871,7 @@ func (s *Service) resolveMentions(ctx context.Context, gid, messageID, body, aut
 		} else if r, ok := cache[t.Handle]; ok {
 			rec.Resolution = r
 		} else {
-			r, err := s.classifyNonMember(ctx, t.Handle)
+			r, err := s.classifyNonMember(ctx, gid, t.Handle)
 			if err != nil {
 				return nil, err
 			}
@@ -887,8 +888,12 @@ func (s *Service) resolveMentions(ctx context.Context, gid, messageID, body, aut
 	return out, nil
 }
 
-func (s *Service) classifyNonMember(ctx context.Context, handle string) (string, error) {
-	if _, err := s.models.FindAIModelByHandle(ctx, handle); err == nil {
+func (s *Service) classifyNonMember(ctx context.Context, gid, handle string) (string, error) {
+	g, err := s.repo.GetGroup(ctx, gid)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.models.FindAIModelByHandle(ctx, handle, g.OwnerID); err == nil {
 		return MentionNotMember, nil
 	} else if !errors.Is(err, ErrDirectoryNotFound) {
 		return "", err
@@ -968,7 +973,7 @@ func (s *Service) PostMessage(ctx context.Context, a Actor, gid string, in PostM
 			return nil, errNoCallMentions
 		}
 		for _, spec := range specs {
-			if _, _, err := s.validateAssignee(ctx, spec.MemberID, authors); err != nil {
+			if _, _, err := s.validateAssignee(ctx, gid, spec.MemberID, authors); err != nil {
 				return nil, err
 			}
 		}
@@ -1194,7 +1199,7 @@ func (s *Service) ListMessages(ctx context.Context, a Actor, gid string, in List
 // display-name prefix. Managers also see active non-member AI models
 // (IsMember=false) so they can be added.
 func (s *Service) ResolveMentionCandidates(ctx context.Context, a Actor, gid, q string) ([]MentionCandidate, error) {
-	_, m, err := s.access(ctx, a, gid)
+	g, m, err := s.access(ctx, a, gid)
 	if err != nil {
 		return nil, err
 	}
@@ -1233,7 +1238,7 @@ func (s *Service) ResolveMentionCandidates(ctx context.Context, a Actor, gid, q 
 		out = out[:limit]
 	}
 	if canManage(a, m) && len(out) < limit {
-		extra, err := s.models.SearchAIModels(ctx, q, limit)
+		extra, err := s.models.SearchAIModels(ctx, q, limit, g.OwnerID)
 		if err != nil {
 			return nil, err
 		}
@@ -1259,4 +1264,14 @@ func (s *Service) EventsAfter(ctx context.Context, gid string, after int64, limi
 		out[i] = Event{Seq: r.Seq, Type: r.Type, At: r.CreatedAt, Data: json.RawMessage(r.Data)}
 	}
 	return out, nil
+}
+
+// groupAIModel rechecks persisted group ownership for both request-time and
+// resumed background work. An old cross-owner membership is not authority.
+func (s *Service) groupAIModel(ctx context.Context, gid, modelID string) (AIModelInfo, error) {
+	g, err := s.repo.GetGroup(ctx, gid)
+	if err != nil {
+		return AIModelInfo{}, err
+	}
+	return s.models.GetAIModel(ctx, modelID, g.OwnerID)
 }

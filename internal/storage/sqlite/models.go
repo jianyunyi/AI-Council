@@ -71,12 +71,15 @@ type RunnerWorkspaceRecord struct {
 	CreatedAt     time.Time `gorm:"not null"`
 }
 type TaskRecord struct {
-	ID               string `gorm:"primaryKey;size:64"`
-	OwnerUserID      string `gorm:"size:64;index"`
-	WorkspaceID      string `gorm:"index:idx_tasks_workspace_updated,priority:1"`
-	Title            string `gorm:"size:255"`
-	CreatedBy        string `gorm:"size:64;index:idx_tasks_creator_updated,priority:1"`
-	Origin           string `gorm:"size:32;index;not null;default:direct"`
+	ID string `gorm:"primaryKey;size:64"`
+	// RowVersion is the lifecycle compare-and-swap token. Legacy rows start at
+	// zero; every successful lifecycle mutation advances it exactly once.
+	RowVersion  uint64 `gorm:"not null;default:0"`
+	OwnerUserID string `gorm:"size:64;index"`
+	WorkspaceID string `gorm:"index:idx_tasks_workspace_updated,priority:1"`
+	Title       string `gorm:"size:255"`
+	CreatedBy   string `gorm:"size:64;index:idx_tasks_creator_updated,priority:1"`
+	Origin      string `gorm:"size:32;index;not null;default:direct"`
 	// ExternalKey is the P8 idempotency key for group push-down tasks
 	// ("pd:<requirement>:<attempt>"); NULL for direct tasks. SQLite
 	// unique indexes treat NULLs as distinct, so direct tasks (NULL)
@@ -86,16 +89,22 @@ type TaskRecord struct {
 	// requirement ("" for direct tasks).
 	GroupRequirementID string `gorm:"size:64;not null;default:'';index"`
 	Requirement        string
-	ConstraintsJSON  []byte
-	AcceptanceJSON   []byte
-	State            string `gorm:"index:idx_tasks_state_updated,priority:1"`
-	PlanVersion      int
-	ApprovalHash     string
-	ApprovalGranted  bool
-	PlanJSON         []byte
-	VerificationJSON []byte
-	CreatedAt        time.Time
-	UpdatedAt        time.Time `gorm:"index:idx_tasks_workspace_updated,priority:2;index:idx_tasks_state_updated,priority:2;index:idx_tasks_creator_updated,priority:2"`
+	ConstraintsJSON    []byte
+	AcceptanceJSON     []byte
+	State              string `gorm:"index:idx_tasks_state_updated,priority:1"`
+	PlanVersion        int
+	ApprovalHash       string
+	ApprovalGranted    bool
+	// Runner approval credentials are persisted so an EXECUTING task can be
+	// safely resumed after Council restart with the exact same signature
+	// binding, expiry, and one-time nonce.
+	ApprovalSignature string
+	ApprovalExpiresAt int64
+	ApprovalNonce     string
+	PlanJSON          []byte
+	VerificationJSON  []byte
+	CreatedAt         time.Time
+	UpdatedAt         time.Time `gorm:"index:idx_tasks_workspace_updated,priority:2;index:idx_tasks_state_updated,priority:2;index:idx_tasks_creator_updated,priority:2"`
 }
 type SeatRecord struct {
 	ID                string `gorm:"primaryKey;size:64"`
@@ -118,11 +127,14 @@ type ModelInvocationRecord struct {
 }
 
 type ExecutionRecord struct {
-	RequestID    string `gorm:"primaryKey;size:128"`
-	Status       string `gorm:"size:16;index"`
-	ResponseJSON []byte `gorm:"not null"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	RequestID string `gorm:"primaryKey;size:128"`
+	// RequestSignature binds the idempotency key to the verified approval.
+	// Empty legacy bindings are never eligible for automatic re-execution.
+	RequestSignature string
+	Status           string `gorm:"size:16;index"`
+	ResponseJSON     []byte `gorm:"not null"`
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 type UserRecord struct {
 	ID              string  `gorm:"primaryKey;size:64"`
@@ -261,7 +273,7 @@ func (AIModelRecord) TableName() string { return "ai_models" }
 // ModelWorkspaceRecord binds an AI model to its private workspace and tracks
 // Runner registration for that workspace.
 type ModelWorkspaceRecord struct {
-	AIModelID string `gorm:"primaryKey;size:64"`
+	AIModelID   string `gorm:"primaryKey;size:64"`
 	WorkspaceID string `gorm:"size:64;not null;uniqueIndex:uq_model_workspaces_ws"`
 	// RunnerWorkspaceID is the ID the Runner knows the workspace by (in this
 	// codebase the workspace ID itself); empty until registration succeeds.
