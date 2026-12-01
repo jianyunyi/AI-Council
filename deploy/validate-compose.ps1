@@ -29,6 +29,8 @@ $validationValues = [ordered]@{
     RUNNER_TOKEN               = 'validation-only-runner-token'
     AICOUNCIL_BACKUP_KEY       = ('a' * 64)
     AICOUNCIL_APPROVAL_SIGNING_KEY = ('b' * 64)
+    # TEST ONLY dummy value: Compose requires the variable to be set (P10.3); validation never uses a real key.
+    PROVIDER_KEY_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     TLS_CERT                   = '/certs/validation.crt'
     TLS_KEY                    = '/certs/validation.key'
 }

@@ -82,6 +82,7 @@ jobs:
       COUNCIL_BOOTSTRAP_PASSWORD: validation-only-password
       AICOUNCIL_BACKUP_KEY: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       AICOUNCIL_APPROVAL_SIGNING_KEY: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      PROVIDER_KEY_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
       RUNNER_TOKEN: validation-only-runner-token
       TLS_CERT: /certs/validation.crt
       TLS_KEY: /certs/validation.key
