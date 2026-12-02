@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 
@@ -42,12 +43,22 @@ type response struct {
 }
 
 func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider.Response, error) {
+	if len(bytes.TrimSpace(req.JSONSchema)) > 0 {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "json_schema"}
+	}
+	if req.ReasoningEffort != "" {
+		return provider.Response{}, &provider.UnsupportedCapabilityError{Provider: p.Name(), Capability: "reasoning_effort"}
+	}
 	model := req.Model
 	if model == "" {
 		model = p.model
 	}
-	payload := map[string]any{"model": model, "max_tokens": 4096, "messages": req.Messages}
-	if req.Temperature != 0 {
+	maxTokens := int64(4096)
+	if req.MaxOutputTokens > 0 {
+		maxTokens = req.MaxOutputTokens
+	}
+	payload := map[string]any{"model": model, "max_tokens": maxTokens, "messages": req.Messages}
+	if req.TemperatureSet || req.Temperature != 0 {
 		payload["temperature"] = req.Temperature
 	}
 	var out response

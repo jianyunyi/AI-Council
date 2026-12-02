@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aicouncil/aicouncil/internal/council/schema"
@@ -37,7 +39,62 @@ import (
 // P7). Unknown kinds drain quietly so a stale binary never wedges the
 // queue.
 func (s *Service) runJob(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) error {
+	jobCtx, cancel := context.WithCancel(ctx)
+	stopRenew := make(chan struct{})
+	renewDone := make(chan struct{})
+	leaseLost := make(chan struct{})
+	var lostOnce sync.Once
+	renewEvery := s.jobLeaseRenewEvery
+	if renewEvery <= 0 {
+		renewEvery = jobLeaseDuration / 3
+	}
+	go func() {
+		defer close(renewDone)
+		ticker := time.NewTicker(renewEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopRenew:
+				return
+			case <-jobCtx.Done():
+				return
+			case <-ticker.C:
+				now := s.now()
+				err := s.reqRepo.RenewJobLease(ctx, job.ID, workerID, job.LeaseEpoch, now, now.Add(jobLeaseDuration))
+				if errors.Is(err, sqlite.ErrJobLeaseLost) {
+					lostOnce.Do(func() { close(leaseLost) })
+					cancel()
+					return
+				}
+				if err != nil && ctx.Err() == nil {
+					log.Printf("group worker: renew lease for job %s: %v", job.ID, err)
+				}
+			}
+		}
+	}()
+	err := s.runClaimedJob(jobCtx, workerID, job)
+	close(stopRenew)
+	cancel()
+	<-renewDone
+	select {
+	case <-leaseLost:
+		current, getErr := s.reqRepo.GetJob(ctx, job.ID)
+		if getErr == nil && current.State == "done" {
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		return sqlite.ErrJobLeaseLost
+	default:
+		return err
+	}
+}
+
+func (s *Service) runClaimedJob(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) error {
 	switch job.Kind {
+	case JobKindPropose:
+		return s.runProposalJob(ctx, workerID, job)
 	case JobKindReview:
 		return s.runReviewJob(ctx, workerID, job)
 	case JobKindRedTeam:
@@ -45,7 +102,9 @@ func (s *Service) runJob(ctx context.Context, workerID string, job *sqlite.Group
 	case JobKindResult:
 		return s.runResultJob(ctx, workerID, job)
 	default:
-		return s.runProposalJob(ctx, workerID, job)
+		// Never infer a job's semantics from its kind. A future or corrupted
+		// kind must not trigger proposal provider calls or mutate a requirement.
+		return s.completeJob(ctx, workerID, job)
 	}
 }
 
@@ -55,49 +114,118 @@ func (s *Service) runProposalJob(ctx context.Context, workerID string, job *sqli
 	if err != nil {
 		return err
 	}
+	if req.WorkflowGeneration != job.WorkflowGeneration {
+		return s.completeJob(ctx, workerID, job)
+	}
 	switch req.State {
 	case ReqCancelled, ReqProposed, ReqProposalFailed, ReqFailed:
 		// Terminal or already satisfied (e.g. a duplicate job after a
 		// crash between commit and job completion): drain quietly.
 		return s.completeJob(ctx, workerID, job)
 	}
-	if err := s.startRequirement(ctx, req); err != nil {
+	stale, err := s.startRequirement(ctx, workerID, job)
+	if err != nil {
 		return err
+	}
+	if stale {
+		return s.completeJob(ctx, workerID, job)
 	}
 	req, err = s.reqRepo.GetRequirement(ctx, job.RequirementID)
 	if err != nil {
 		return err
 	}
-	if req.State != ReqProposing {
+	if req.WorkflowGeneration != job.WorkflowGeneration || req.State != ReqProposing {
 		// Cancelled concurrently, or the CAS was lost to another worker.
 		return s.completeJob(ctx, workerID, job)
 	}
 	return s.generateProposal(ctx, workerID, job, req)
 }
 
-// startRequirement moves dispatched -> proposing. "proposing" is left
-// as-is: it means a previous attempt (crashed worker, re-queued job)
-// already started, and generation is idempotent to re-enter.
-func (s *Service) startRequirement(ctx context.Context, req *sqlite.GroupRequirementRecord) error {
-	if req.State == ReqProposing {
+// startRequirement fences the dispatched -> proposing transition with both
+// the live job lease and the generation the job was created for. A retry or
+// revision must not be advanced by a delayed worker from an older generation.
+func (s *Service) startRequirement(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) (bool, error) {
+	mu := s.lock(job.GroupID)
+	mu.Lock()
+	defer mu.Unlock()
+	stale := false
+	var published *Event
+	err := s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		at := s.now()
+		if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return err
+		}
+		cur, err := txReq.GetRequirement(ctx, job.RequirementID)
+		if err != nil {
+			return err
+		}
+		if cur.WorkflowGeneration != job.WorkflowGeneration {
+			stale = true
+			return nil
+		}
+		if cur.State == ReqProposing {
+			return nil
+		}
+		if cur.State != ReqDispatched {
+			stale = true
+			return nil
+		}
+		ok, err := txReq.UpdateRequirementState(ctx, cur.ID, []string{ReqDispatched}, cur.Version, map[string]any{
+			"state": ReqProposing, "state_changed_at": at, "updated_at": at,
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			stale = true
+			return nil
+		}
+		_, evSeq, err := tx.NextSeqs(ctx, cur.GroupID, false, at)
+		if err != nil {
+			return err
+		}
+		evRec, ev, err := buildEvent(cur.GroupID, evSeq, "requirement.state_changed",
+			RequirementEventData{RequirementID: cur.ID, State: ReqProposing, Version: cur.Version + 1}, at)
+		if err != nil {
+			return err
+		}
+		if err := tx.AppendEvent(ctx, evRec); err != nil {
+			return err
+		}
+		published = &ev
 		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	if req.State != ReqDispatched {
-		return nil
+	if published != nil {
+		s.hub.Publish(job.GroupID, *published)
 	}
-	_, err := s.transitionState(ctx, req, ReqProposing, map[string]any{})
-	return err
+	return stale, nil
 }
 
 // generateProposal runs the budget check, the invocation (with one repair
 // round-trip for unparseable replies) and the commit.
 func (s *Service) generateProposal(ctx context.Context, workerID string, job *sqlite.GroupJobRecord, req *sqlite.GroupRequirementRecord) error {
 	assignee, err := s.repo.GetMember(ctx, req.GroupID, req.AssigneeMemberID)
-	if err != nil || assignee.RemovedAt != nil {
+	if errors.Is(err, sqlite.ErrGroupMemberNotFound) {
 		return s.failAndComplete(ctx, workerID, job, req, FailAssigneeGone, "assignee is no longer a group member")
 	}
-	info, err := s.models.GetAIModel(ctx, req.AssigneeAIModelID)
-	if err != nil || info.Status != "active" {
+	if err != nil {
+		return err
+	}
+	if assignee.RemovedAt != nil {
+		return s.failAndComplete(ctx, workerID, job, req, FailAssigneeGone, "assignee is no longer a group member")
+	}
+	info, err := s.groupAIModel(ctx, req.GroupID, req.AssigneeAIModelID)
+	if errors.Is(err, ErrDirectoryNotFound) {
+		return s.failAndComplete(ctx, workerID, job, req, FailAssigneeGone, "assignee AI model is not active")
+	}
+	if err != nil {
+		return err
+	}
+	if info.Status != "active" {
 		return s.failAndComplete(ctx, workerID, job, req, FailAssigneeGone, "assignee AI model is not active")
 	}
 	g, err := s.repo.GetGroup(ctx, req.GroupID)
@@ -105,13 +233,19 @@ func (s *Service) generateProposal(ctx context.Context, workerID string, job *sq
 		return err
 	}
 	policy := decodePolicy(g.Policy)
-	contextLines := s.buildContext(ctx, g, req, policy.ContextMessages)
+	contextLines, err := s.buildContext(ctx, g, req, policy.ContextMessages)
+	if err != nil {
+		return err
+	}
 	var acceptance []string
 	if len(req.AcceptanceJSON) > 0 {
 		_ = json.Unmarshal(req.AcceptanceJSON, &acceptance)
 	}
 
-	priorFeedback := s.priorFeedback(ctx, req)
+	priorFeedback, err := s.priorFeedback(ctx, req)
+	if err != nil {
+		return err
+	}
 	var repair *repairContext
 	for attempt := 0; attempt < 2; attempt++ {
 		msgs := buildProposalMessages(req.Title, req.BodyMD, acceptance, contextLines, repair, priorFeedback)
@@ -121,6 +255,9 @@ func (s *Service) generateProposal(ctx context.Context, workerID string, job *sq
 				// Zero additional spend: the check runs before the call.
 				return s.failAndComplete(ctx, workerID, job, req, FailBudgetExhausted, err.Error())
 			}
+			return err
+		}
+		if err := s.assertProposalJobCurrent(ctx, workerID, job); err != nil {
 			return err
 		}
 		purpose := PurposePropose
@@ -148,6 +285,27 @@ func (s *Service) generateProposal(ctx context.Context, workerID string, job *sq
 	return nil // unreachable: the loop always returns
 }
 
+// assertProposalJobCurrent fences provider calls that have not started yet.
+// The external call itself cannot be part of a SQLite transaction; if a lease
+// is revoked after this check, the periodic renewer cancels its context and all
+// subsequent business writes still require the same live token.
+func (s *Service) assertProposalJobCurrent(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) error {
+	return s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, s.now()); err != nil {
+			return err
+		}
+		req, err := txReq.GetRequirement(ctx, job.RequirementID)
+		if err != nil {
+			return err
+		}
+		if req.WorkflowGeneration != job.WorkflowGeneration || req.State != ReqProposing {
+			return sqlite.ErrJobLeaseLost
+		}
+		return nil
+	})
+}
+
 // invoke performs one provider call and writes its ledger row either way.
 // The call is attributed to the requirement's assignee model.
 func (s *Service) invoke(ctx context.Context, job *sqlite.GroupJobRecord, req *sqlite.GroupRequirementRecord, info AIModelInfo, msgs []InvokeMessage, purpose string) (InvokeResult, string, error) {
@@ -157,9 +315,13 @@ func (s *Service) invoke(ctx context.Context, job *sqlite.GroupJobRecord, req *s
 // invokeAs is invoke with an explicit calling model — P7 review jobs
 // invoke the REVIEWER's model, not the requirement assignee's.
 func (s *Service) invokeAs(ctx context.Context, job *sqlite.GroupJobRecord, req *sqlite.GroupRequirementRecord, aiModelID string, info AIModelInfo, msgs []InvokeMessage, purpose string) (InvokeResult, string, error) {
+	g, err := s.repo.GetGroup(ctx, req.GroupID)
+	if err != nil {
+		return InvokeResult{}, "", err
+	}
 	start := s.now()
 	res, err := s.provider.Generate(ctx, InvokeRequest{
-		AIModelID: aiModelID, Model: info.Model,
+		OwnerID: g.OwnerID, AIModelID: aiModelID, Model: info.Model, Purpose: purpose,
 		Messages: msgs, JSONMode: true, Temperature: 0.2,
 	})
 	latency := s.now().Sub(start).Milliseconds()
@@ -190,15 +352,15 @@ func (s *Service) invokeAs(ctx context.Context, job *sqlite.GroupJobRecord, req 
 // providerFailure requeues the job with backoff, or — attempts exhausted —
 // fails the requirement as provider_unavailable.
 func (s *Service) providerFailure(ctx context.Context, workerID string, job *sqlite.GroupJobRecord, req *sqlite.GroupRequirementRecord, cause error) error {
-	state, err := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, s.now(), jobBackoff(job.Attempts), cause)
+	state, err := s.reqRepo.FailOrRetryJob(ctx, job.ID, workerID, job.LeaseEpoch, s.now(), jobBackoff(job.Attempts), cause)
 	if err != nil {
-		if errors.Is(err, sqlite.ErrRequirementNotFound) {
+		if errors.Is(err, sqlite.ErrJobLeaseLost) {
 			return nil // job was cancelled underneath us; nothing to do
 		}
 		return err
 	}
 	if state == "failed" {
-		return s.failRequirement(ctx, req, FailProviderError, truncate(cause.Error(), 2000))
+		return s.finalizeFailedProposalJob(ctx, job, FailProviderError, truncate(cause.Error(), 2000))
 	}
 	return nil // re-queued; the requirement stays in "proposing"
 }
@@ -226,15 +388,23 @@ func (s *Service) commitProposal(ctx context.Context, workerID string, job *sqli
 
 	mu := s.lock(req.GroupID)
 	mu.Lock()
+	defer mu.Unlock()
 	err = s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
 		txReq := sqlite.NewRequirementRepo(tx.DB())
+		if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, now); err != nil {
+			return err
+		}
 		cur, err := txReq.GetRequirement(ctx, req.ID)
 		if err != nil {
 			return err
 		}
+		if cur.WorkflowGeneration != job.WorkflowGeneration {
+			aborted = true
+			return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, now)
+		}
 		if cur.State != ReqProposing {
 			aborted = true // cancelled while the model was thinking
-			return nil
+			return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, now)
 		}
 		count, err := txReq.CountProposals(ctx, req.ID)
 		if err != nil {
@@ -258,7 +428,7 @@ func (s *Service) commitProposal(ctx context.Context, workerID string, job *sqli
 		}
 		if !ok {
 			aborted = true
-			return nil
+			return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, now)
 		}
 		// Proposal card (system message) + its message.created event. The
 		// evSeq allocated WITH the message seq is the event's seq — event
@@ -306,52 +476,137 @@ func (s *Service) commitProposal(ctx context.Context, workerID string, job *sqli
 			return err
 		}
 		published = append(published, ev2)
-		return nil
+		return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, now)
 	})
-	mu.Unlock()
 	if err != nil {
 		return err
 	}
-	for _, ev := range published {
-		s.hub.Publish(req.GroupID, ev)
-	}
+	s.publishProposalEvents(req.GroupID, published)
 	if !aborted {
 		s.record(ctx, req.AssigneeAIModelID, "group.requirement_proposed", req.GroupID, "group_requirement", req.ID,
 			map[string]any{"summary": truncate(summary, 200)})
 	}
-	return s.completeJob(ctx, workerID, job)
+	job.State = "done"
+	return nil
+}
+
+func (s *Service) publishProposalEvents(groupID string, events []Event) {
+	if s.beforeProposalEventsPublish != nil {
+		s.beforeProposalEventsPublish()
+	}
+	for _, ev := range events {
+		s.hub.Publish(groupID, ev)
+	}
 }
 
 // failAndComplete fails the requirement (terminal) and completes the job.
 func (s *Service) failAndComplete(ctx context.Context, workerID string, job *sqlite.GroupJobRecord, req *sqlite.GroupRequirementRecord, code, detail string) error {
-	if err := s.failRequirement(ctx, req, code, detail); err != nil {
-		return err
-	}
-	return s.completeJob(ctx, workerID, job)
+	return s.finishProposalFailure(ctx, workerID, job, code, detail, false)
 }
 
-// failRequirement transitions a requirement to its failure state
-// (proposal_failed for invalid plans, failed otherwise), emits
-// state_changed and posts a system card. A lost CAS (already terminal or
-// cancelled) is not an error.
-func (s *Service) failRequirement(ctx context.Context, req *sqlite.GroupRequirementRecord, code, detail string) error {
+// finishProposalFailure couples the proposal job fence, generation check,
+// requirement transition, event/card writes, and job finalization in one
+// SQLite transaction. Failed-job recovery uses the same path, so a stale
+// finalizer cannot fail a requirement after a retry or revision.
+func (s *Service) finishProposalFailure(ctx context.Context, workerID string, job *sqlite.GroupJobRecord, code, detail string, failedFinalizer bool) error {
+	if job == nil {
+		return errors.New("group worker: missing proposal job token")
+	}
 	toState := ReqFailed
 	if code == FailInvalidPlan {
 		toState = ReqProposalFailed
 	}
-	ok, err := s.transitionState(ctx, req, toState, map[string]any{
-		"failure_code": code, "failure_detail": truncate(detail, 2000),
+	mu := s.lock(job.GroupID)
+	mu.Lock()
+	defer mu.Unlock()
+	var published []Event
+	err := s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
+		txReq := sqlite.NewRequirementRepo(tx.DB())
+		at := s.now()
+		if failedFinalizer {
+			claimed, err := txReq.BeginFailedJobFinalization(ctx, job.ID, job.LeaseEpoch, at)
+			if err != nil || !claimed {
+				return err
+			}
+		} else if err := txReq.AssertJobLease(ctx, job.ID, workerID, job.LeaseEpoch, at); err != nil {
+			return err
+		}
+		req, err := txReq.GetRequirement(ctx, job.RequirementID)
+		if errors.Is(err, sqlite.ErrRequirementNotFound) {
+			if failedFinalizer {
+				return nil
+			}
+			return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at)
+		}
+		if err != nil {
+			return err
+		}
+		if req.WorkflowGeneration == job.WorkflowGeneration && (req.State == ReqDispatched || req.State == ReqProposing) {
+			ok, err := txReq.UpdateRequirementState(ctx, req.ID, []string{ReqDispatched, ReqProposing}, req.Version, map[string]any{
+				"state": toState, "failure_code": code, "failure_detail": truncate(detail, 2000),
+				"terminal_at": at, "state_changed_at": at, "updated_at": at,
+			})
+			if err != nil {
+				return err
+			}
+			if ok {
+				_, evSeq, err := tx.NextSeqs(ctx, req.GroupID, false, at)
+				if err != nil {
+					return err
+				}
+				evRec, ev, err := buildEvent(req.GroupID, evSeq, "requirement.state_changed",
+					RequirementEventData{RequirementID: req.ID, State: toState, Version: req.Version + 1, FailureCode: code}, at)
+				if err != nil {
+					return err
+				}
+				if err := tx.AppendEvent(ctx, evRec); err != nil {
+					return err
+				}
+				published = append(published, ev)
+
+				payload, _ := json.Marshal(map[string]any{
+					"requirement_id": req.ID, "state": toState, "failure_code": code,
+				})
+				msgSeq, cardEvSeq, err := tx.NextSeqs(ctx, req.GroupID, true, at)
+				if err != nil {
+					return err
+				}
+				card := &sqlite.ChatMessageRecord{
+					ID: newID("msg_"), GroupID: req.GroupID, Seq: msgSeq, AuthorType: AuthorSystem,
+					Kind: KindProposalCard, BodyMD: fmt.Sprintf("Requirement failed (%s): %s", code, truncateRunes(detail, 300)),
+					Payload: payload, RequirementID: req.ID, Status: "final", CreatedAt: at,
+				}
+				if err := tx.CreateMessage(ctx, card); err != nil {
+					return err
+				}
+				authors, _, err := s.authorMap(ctx, req.GroupID)
+				if err != nil {
+					return err
+				}
+				view := messageView(*card, nil, authors)
+				cardEvent, cardEv, err := buildEvent(req.GroupID, cardEvSeq, "message.created", view, at)
+				if err != nil {
+					return err
+				}
+				if err := tx.AppendEvent(ctx, cardEvent); err != nil {
+					return err
+				}
+				published = append(published, cardEv)
+			}
+		}
+		if failedFinalizer {
+			return nil
+		}
+		return txReq.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, at)
 	})
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return nil
+	s.publishProposalEvents(job.GroupID, published)
+	if !failedFinalizer {
+		job.State = "done"
 	}
-	cardBody := fmt.Sprintf("Requirement failed (%s): %s", code, truncateRunes(detail, 300))
-	return s.postSystemCard(ctx, req, KindProposalCard, cardBody, map[string]any{
-		"requirement_id": req.ID, "state": toState, "failure_code": code,
-	})
+	return nil
 }
 
 // transitionState CASes a requirement into toState and appends the
@@ -460,17 +715,17 @@ func (s *Service) postSystemCard(ctx context.Context, req *sqlite.GroupRequireme
 
 // buildContext renders the most recent text messages (oldest first) as
 // "@handle: body" lines, bounded by count and the policy token budget.
-func (s *Service) buildContext(ctx context.Context, g *sqlite.ChatGroupRecord, req *sqlite.GroupRequirementRecord, maxMessages int) []string {
+func (s *Service) buildContext(ctx context.Context, g *sqlite.ChatGroupRecord, req *sqlite.GroupRequirementRecord, maxMessages int) ([]string, error) {
 	if maxMessages <= 0 {
 		maxMessages = 20
 	}
 	recs, _, err := s.repo.ListMessages(ctx, sqlite.MessageListFilter{GroupID: g.ID, Limit: maxMessages})
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	authors, _, err := s.authorMap(ctx, g.ID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	policy := decodePolicy(g.Policy)
 	maxChars := 16000
@@ -494,7 +749,7 @@ func (s *Service) buildContext(ctx context.Context, g *sqlite.ChatGroupRecord, r
 		}
 		lines = append(lines, line)
 	}
-	return lines
+	return lines, nil
 }
 
 func estimateTokens(msgs []InvokeMessage) int64 {
@@ -506,13 +761,27 @@ func estimateTokens(msgs []InvokeMessage) int64 {
 }
 
 func (s *Service) completeJob(ctx context.Context, workerID string, job *sqlite.GroupJobRecord) error {
-	if err := s.reqRepo.CompleteJob(ctx, job.ID, workerID, s.now()); err != nil {
-		if errors.Is(err, sqlite.ErrRequirementNotFound) {
+	if err := s.reqRepo.CompleteJob(ctx, job.ID, workerID, job.LeaseEpoch, s.now()); err != nil {
+		if errors.Is(err, sqlite.ErrJobLeaseLost) {
 			return nil // cancelled underneath us
 		}
 		return err
 	}
 	return nil
+}
+
+func (s *Service) markFailedJobFinalized(ctx context.Context, job *sqlite.GroupJobRecord) error {
+	if job == nil {
+		return errors.New("group worker: missing failed job token")
+	}
+	return s.repo.Tx(ctx, func(tx *sqlite.GroupRepo) error {
+		at := s.now()
+		return sqlite.NewRequirementRepo(tx.DB()).MarkFailedJobFinalized(ctx, job.ID, job.LeaseEpoch, at)
+	})
+}
+
+func (s *Service) finalizeFailedProposalJob(ctx context.Context, job *sqlite.GroupJobRecord, code, detail string) error {
+	return s.finishProposalFailure(ctx, "", job, code, detail, true)
 }
 
 // claimNext claims the head queued job for workerID. Returns (nil, nil)
@@ -536,6 +805,9 @@ func (s *Service) claimNext(ctx context.Context, workerID string) (*sqlite.Group
 	}
 	job.State = "running"
 	job.Attempts++
+	job.LeaseEpoch++
+	leaseUntil := now.Add(jobLeaseDuration)
+	job.LeaseExpiresAt = &leaseUntil
 	return job, nil
 }
 
@@ -543,39 +815,31 @@ func (s *Service) claimNext(ctx context.Context, workerID string) (*sqlite.Group
 // exhausted their attempts while running fail their requirement as
 // provider_unavailable (the worker holding them is gone).
 func (s *Service) requeueExpired(ctx context.Context) error {
-	rows, err := s.reqRepo.RequeueExpiredLeases(ctx, s.now())
+	_, err := s.reqRepo.RequeueExpiredLeases(ctx, s.now())
 	if err != nil {
 		return err
 	}
-	for i := range rows {
-		if rows[i].State != "failed" {
-			continue
+	jobs, err := s.reqRepo.UnfinalizedFailedJobs(ctx, []string{JobKindPropose, JobKindReview, JobKindRedTeam, JobKindResult})
+	if err != nil {
+		return err
+	}
+	for i := range jobs {
+		job := &jobs[i]
+		switch job.Kind {
+		case JobKindPropose:
+			err = s.finalizeFailedProposalJob(ctx, job, FailProviderError, job.LastError)
+		case JobKindReview:
+			// P7: failed review jobs error their decision so the round can close.
+			err = s.expireReviewJob(ctx, job)
+		case JobKindRedTeam:
+			// P8: failed red-team jobs error their check so a manager can retry.
+			err = s.expireRedTeamJob(ctx, job)
+		case JobKindResult:
+			// P9: failed result jobs commit a facts-only submission.
+			err = s.expireResultJob(ctx, job)
 		}
-		if rows[i].Kind == JobKindReview {
-			// P7: an exhausted review job errors its decision so the
-			// round can still close; the requirement itself is untouched.
-			_ = s.expireReviewJob(ctx, &rows[i])
-			continue
-		}
-		if rows[i].Kind == JobKindRedTeam {
-			// P8: an exhausted red-team job errors its check so a
-			// manager can retry it; the requirement stays review_passed.
-			_ = s.expireRedTeamJob(ctx, &rows[i])
-			continue
-		}
-		if rows[i].Kind == JobKindResult {
-			// P9: an exhausted result job commits its submission
-			// facts-only; the requirement never strands in
-			// executed/execution_failed.
-			_ = s.expireResultJob(ctx, &rows[i])
-			continue
-		}
-		req, err := s.reqRepo.GetRequirement(ctx, rows[i].RequirementID)
 		if err != nil {
-			continue
-		}
-		if req.State == ReqDispatched || req.State == ReqProposing {
-			_ = s.failRequirement(ctx, req, FailProviderError, "worker lease expired; attempts exhausted")
+			return fmt.Errorf("recover failed job %s (%s): %w", job.ID, job.Kind, err)
 		}
 	}
 	return nil

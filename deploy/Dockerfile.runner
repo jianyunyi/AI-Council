@@ -4,6 +4,7 @@ ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=$GOPROXY
 COPY . .
 RUN CGO_ENABLED=0 go build -o /out/runner ./cmd/workspace-runner
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aicouncil-admin ./cmd/aicouncil-admin
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
 # Verification commands need a real toolchain, so the runtime image is a slim
@@ -28,6 +29,7 @@ COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 ENV PATH="/usr/local/go/bin:${PATH}"
 COPY --from=build /out/runner /usr/local/bin/runner
+COPY --from=build /out/aicouncil-admin /aicouncil-admin
 COPY --from=build /out/healthcheck /healthcheck
 USER runner
 WORKDIR /app

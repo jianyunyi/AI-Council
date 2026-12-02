@@ -46,3 +46,77 @@ func TestTransactionAppliesAndRestoresPatches(t *testing.T) {
 	got, _ = os.ReadFile(first)
 	require.Equal(t, "one\n", string(got))
 }
+
+func TestTransactionRejectsDuplicateTargetPathsBeforeWriting(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "main.go")
+	require.NoError(t, os.WriteFile(path, []byte("old\n"), 0o600))
+	guard, err := pathguard.New(root, 1<<20)
+	require.NoError(t, err)
+	defer guard.Close()
+	tx := NewTransaction(guard)
+	defer tx.Close()
+	_, err = tx.Apply(context.Background(), []schema.Patch{
+		{Path: "main.go", UnifiedDiff: "@@ -1 +1 @@\n-old\n+first\n"},
+		{Path: "./main.go", UnifiedDiff: "@@ -1 +1 @@\n-old\n+second\n"},
+	})
+	require.ErrorIs(t, err, ErrDuplicatePatchPath)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "old\n", string(got))
+}
+
+func TestRestoreRefusesToOverwriteConcurrentContentChange(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "main.go")
+	require.NoError(t, os.WriteFile(path, []byte("old\n"), 0o600))
+	guard, err := pathguard.New(root, 1<<20)
+	require.NoError(t, err)
+	defer guard.Close()
+	tx := NewTransaction(guard)
+	defer tx.Close()
+	_, err = tx.Apply(context.Background(), []schema.Patch{{Path: "main.go", UnifiedDiff: "@@ -1 +1 @@\n-old\n+runner\n"}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("concurrent\n"), 0o600))
+	require.ErrorIs(t, tx.Restore(), ErrRollbackConflict)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "concurrent\n", string(got))
+}
+
+func TestTransactionRestoresCreatedFile(t *testing.T) {
+	root := t.TempDir()
+	guard, err := pathguard.New(root, 1<<20)
+	require.NoError(t, err)
+	defer guard.Close()
+	tx := NewTransaction(guard)
+	defer tx.Close()
+	_, err = tx.Apply(context.Background(), []schema.Patch{{Path: "created.txt", UnifiedDiff: "@@ -0,0 +1 @@\n+created\n"}})
+	require.NoError(t, err)
+
+	path := filepath.Join(root, "created.txt")
+	_, err = os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, tx.Restore())
+	_, err = os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestRestoreRefusesToRemoveReplacedCreatedFile(t *testing.T) {
+	root := t.TempDir()
+	guard, err := pathguard.New(root, 1<<20)
+	require.NoError(t, err)
+	defer guard.Close()
+	tx := NewTransaction(guard)
+	defer tx.Close()
+	_, err = tx.Apply(context.Background(), []schema.Patch{{Path: "created.txt", UnifiedDiff: "@@ -0,0 +1 @@\n+created\n"}})
+	require.NoError(t, err)
+	path := filepath.Join(root, "created.txt")
+	replacement := filepath.Join(root, "replacement.tmp")
+	require.NoError(t, os.WriteFile(replacement, []byte("created\n"), 0o600))
+	require.NoError(t, os.Rename(replacement, path))
+	require.ErrorIs(t, tx.Restore(), ErrRollbackConflict)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "created\n", string(got))
+}

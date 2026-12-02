@@ -97,6 +97,16 @@ func (s *Service) lock(id string) *sync.Mutex {
 }
 
 func (s *Service) Create(ctx context.Context, actorID string, in CreateInput) (*View, error) {
+	return s.create(ctx, actorID, in, OwnerScope(actorID))
+}
+
+// CreateGlobalAdmin retains the explicit administrator path for enabling a
+// profile owned by another user. The enabling actor still owns the model.
+func (s *Service) CreateGlobalAdmin(ctx context.Context, actorID string, in CreateInput) (*View, error) {
+	return s.create(ctx, actorID, in, GlobalAdminScope())
+}
+
+func (s *Service) create(ctx context.Context, actorID string, in CreateInput, scope AccessScope) (*View, error) {
 	in.Handle = strings.ToLower(strings.TrimSpace(in.Handle))
 	in.Model = strings.TrimSpace(in.Model)
 	in.DisplayName = strings.TrimSpace(in.DisplayName)
@@ -117,12 +127,15 @@ func (s *Service) Create(ctx context.Context, actorID string, in CreateInput) (*
 		return nil, err
 	}
 
-	prof, err := s.profiles.GetProfile(ctx, in.ProviderProfileID)
+	prof, err := s.profiles.GetProfile(ctx, in.ProviderProfileID, scope)
 	if errors.Is(err, ErrProfileNotFound) {
 		return nil, errProfileMissing
 	}
 	if err != nil {
 		return nil, err
+	}
+	if scope.IsGlobalAdmin() && prof.OwnerUserID != actorID {
+		return nil, errProfileOwner
 	}
 	if !prof.Enabled {
 		return nil, errProfileOff
@@ -133,7 +146,7 @@ func (s *Service) Create(ctx context.Context, actorID string, in CreateInput) (*
 
 	var warnings []string
 	if s.models != nil {
-		offered, lerr := s.models.ListModels(ctx, prof.ID)
+		offered, lerr := s.models.ListModels(ctx, prof.ID, scope)
 		if lerr != nil {
 			warnings = append(warnings, "model_unverified")
 		} else if !contains(offered, in.Model) {
@@ -166,7 +179,7 @@ func (s *Service) Create(ctx context.Context, actorID string, in CreateInput) (*
 	id := rec.ID
 	s.spawn(func() { s.Provision(context.Background(), id) })
 
-	v, err := s.Get(ctx, id)
+	v, err := s.Get(ctx, id, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -216,8 +229,8 @@ func (s *Service) ResumePending(ctx context.Context) error {
 }
 
 // RetryWorkspace moves an errored workspace back to provisioning.
-func (s *Service) RetryWorkspace(ctx context.Context, aiModelID string) (*View, error) {
-	w, err := s.repo.GetWorkspace(ctx, aiModelID)
+func (s *Service) RetryWorkspace(ctx context.Context, aiModelID string, scope AccessScope) (*View, error) {
+	w, err := s.getWorkspace(ctx, aiModelID, scope)
 	if errors.Is(err, sqlite.ErrAIModelNotFound) {
 		return nil, errNotFound
 	}
@@ -227,16 +240,16 @@ func (s *Service) RetryWorkspace(ctx context.Context, aiModelID string) (*View, 
 	if w.Status != WSError {
 		return nil, errNotRetryable
 	}
-	if ok, err := s.repo.RequeueWorkspace(ctx, aiModelID); err != nil {
+	if ok, err := s.requeueWorkspace(ctx, aiModelID, scope); err != nil {
 		return nil, err
 	} else if ok {
 		s.spawn(func() { s.Provision(context.Background(), aiModelID) })
 	}
-	return s.Get(ctx, aiModelID)
+	return s.Get(ctx, aiModelID, scope)
 }
 
-func (s *Service) Update(ctx context.Context, id string, in UpdateInput) (*View, error) {
-	cur, err := s.repo.Get(ctx, id)
+func (s *Service) Update(ctx context.Context, id string, in UpdateInput, scope AccessScope) (*View, error) {
+	cur, err := s.getModel(ctx, id, scope)
 	if errors.Is(err, sqlite.ErrAIModelNotFound) {
 		return nil, errNotFound
 	}
@@ -265,18 +278,18 @@ func (s *Service) Update(ctx context.Context, id string, in UpdateInput) (*View,
 			return nil, errInvalidStatus
 		}
 		if st == StatusDisabled {
-			return s.Disable(ctx, id)
+			return s.Disable(ctx, id, scope)
 		}
 		fields["status"] = st
 		reactivate = cur.Status == StatusDisabled && st == StatusActive
 	}
 	if len(fields) > 0 {
-		if err := s.repo.UpdateFields(ctx, id, fields); err != nil {
+		if err := s.updateFields(ctx, id, scope, fields); err != nil {
 			return nil, err
 		}
 	}
 	if reactivate {
-		w, err := s.repo.GetWorkspace(ctx, id)
+		w, err := s.getWorkspace(ctx, id, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -284,25 +297,25 @@ func (s *Service) Update(ctx context.Context, id string, in UpdateInput) (*View,
 			if err := s.ws.UnarchiveWorkspace(ctx, w.WorkspaceID); err != nil {
 				return nil, err
 			}
-			if ok, err := s.repo.RequeueWorkspace(ctx, id); err != nil {
+			if ok, err := s.requeueWorkspace(ctx, id, scope); err != nil {
 				return nil, err
 			} else if ok {
 				s.spawn(func() { s.Provision(context.Background(), id) })
 			}
 		}
 	}
-	return s.Get(ctx, id)
+	return s.Get(ctx, id, scope)
 }
 
 // Disable is the DELETE semantics: soft-disable plus archive. Never a hard delete. Idempotent.
-func (s *Service) Disable(ctx context.Context, id string) (*View, error) {
-	if err := s.repo.UpdateFields(ctx, id, map[string]any{"status": StatusDisabled}); err != nil {
+func (s *Service) Disable(ctx context.Context, id string, scope AccessScope) (*View, error) {
+	if err := s.updateFields(ctx, id, scope, map[string]any{"status": StatusDisabled}); err != nil {
 		if errors.Is(err, sqlite.ErrAIModelNotFound) {
 			return nil, errNotFound
 		}
 		return nil, err
 	}
-	w, err := s.repo.GetWorkspace(ctx, id)
+	w, err := s.getWorkspace(ctx, id, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -310,33 +323,39 @@ func (s *Service) Disable(ctx context.Context, id string) (*View, error) {
 		if err := s.ws.ArchiveWorkspace(ctx, w.WorkspaceID); err != nil {
 			return nil, err
 		}
-		if _, err := s.repo.ArchiveWorkspace(ctx, id); err != nil {
+		if _, err := s.archiveWorkspace(ctx, id, scope); err != nil {
 			return nil, err
 		}
 	}
-	return s.Get(ctx, id)
+	return s.Get(ctx, id, scope)
 }
 
-func (s *Service) Get(ctx context.Context, id string) (*View, error) {
-	rec, err := s.repo.Get(ctx, id)
+func (s *Service) Get(ctx context.Context, id string, scope AccessScope) (*View, error) {
+	rec, err := s.getModel(ctx, id, scope)
 	if errors.Is(err, sqlite.ErrAIModelNotFound) {
 		return nil, errNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.toView(ctx, rec, map[string]ProfileInfo{})
+	return s.toView(ctx, rec, map[string]ProfileInfo{}, scope)
 }
 
-func (s *Service) List(ctx context.Context, f sqlite.AIModelFilter) ([]View, error) {
-	recs, err := s.repo.List(ctx, f)
+func (s *Service) List(ctx context.Context, f sqlite.AIModelFilter, scope AccessScope) ([]View, error) {
+	var recs []sqlite.AIModelRecord
+	var err error
+	if scope.globalAdmin {
+		recs, err = s.repo.List(ctx, f)
+	} else {
+		recs, err = s.repo.ListOwned(ctx, f, scope.ownerID)
+	}
 	if err != nil {
 		return nil, err
 	}
 	cache := map[string]ProfileInfo{}
 	out := make([]View, 0, len(recs))
 	for i := range recs {
-		v, err := s.toView(ctx, &recs[i], cache)
+		v, err := s.toView(ctx, &recs[i], cache, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -345,18 +364,53 @@ func (s *Service) List(ctx context.Context, f sqlite.AIModelFilter) ([]View, err
 	return out, nil
 }
 
-func (s *Service) GetWorkspace(ctx context.Context, id string) (*WorkspaceView, error) {
-	v, err := s.Get(ctx, id)
+func (s *Service) GetWorkspace(ctx context.Context, id string, scope AccessScope) (*WorkspaceView, error) {
+	v, err := s.Get(ctx, id, scope)
 	if err != nil {
 		return nil, err
 	}
 	return v.Workspace, nil
 }
 
-func (s *Service) toView(ctx context.Context, rec *sqlite.AIModelRecord, cache map[string]ProfileInfo) (*View, error) {
+func (s *Service) getModel(ctx context.Context, id string, scope AccessScope) (*sqlite.AIModelRecord, error) {
+	if scope.globalAdmin {
+		return s.repo.Get(ctx, id)
+	}
+	return s.repo.GetOwned(ctx, id, scope.ownerID)
+}
+
+func (s *Service) getWorkspace(ctx context.Context, id string, scope AccessScope) (*sqlite.ModelWorkspaceRecord, error) {
+	if scope.globalAdmin {
+		return s.repo.GetWorkspace(ctx, id)
+	}
+	return s.repo.GetWorkspaceOwned(ctx, id, scope.ownerID)
+}
+
+func (s *Service) updateFields(ctx context.Context, id string, scope AccessScope, fields map[string]any) error {
+	if scope.globalAdmin {
+		return s.repo.UpdateFields(ctx, id, fields)
+	}
+	return s.repo.UpdateFieldsOwned(ctx, id, scope.ownerID, fields)
+}
+
+func (s *Service) requeueWorkspace(ctx context.Context, id string, scope AccessScope) (bool, error) {
+	if scope.globalAdmin {
+		return s.repo.RequeueWorkspace(ctx, id)
+	}
+	return s.repo.RequeueWorkspaceOwned(ctx, id, scope.ownerID)
+}
+
+func (s *Service) archiveWorkspace(ctx context.Context, id string, scope AccessScope) (bool, error) {
+	if scope.globalAdmin {
+		return s.repo.ArchiveWorkspace(ctx, id)
+	}
+	return s.repo.ArchiveWorkspaceOwned(ctx, id, scope.ownerID)
+}
+
+func (s *Service) toView(ctx context.Context, rec *sqlite.AIModelRecord, cache map[string]ProfileInfo, scope AccessScope) (*View, error) {
 	prof, ok := cache[rec.ProviderProfileID]
 	if !ok {
-		p, err := s.profiles.GetProfile(ctx, rec.ProviderProfileID)
+		p, err := s.profiles.GetProfile(ctx, rec.ProviderProfileID, scope)
 		if err != nil && !errors.Is(err, ErrProfileNotFound) {
 			return nil, err
 		}
@@ -370,7 +424,7 @@ func (s *Service) toView(ctx context.Context, rec *sqlite.AIModelRecord, cache m
 		Model: rec.Model, Handle: rec.Handle, DisplayName: rec.DisplayName, DefaultParams: params,
 		Status: rec.Status, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
 	}
-	if w, err := s.repo.GetWorkspace(ctx, rec.ID); err == nil {
+	if w, err := s.getWorkspace(ctx, rec.ID, scope); err == nil {
 		v.Workspace = &WorkspaceView{
 			WorkspaceID: w.WorkspaceID, Kind: wskind.ModelPrivate, Status: w.Status, LastError: w.LastError,
 			Attempts: w.Attempts, RunnerReady: w.Status == WSReady && w.RunnerWorkspaceID != "", UpdatedAt: w.UpdatedAt,

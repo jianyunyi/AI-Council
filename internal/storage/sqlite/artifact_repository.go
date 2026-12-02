@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -64,8 +65,21 @@ func (r *ArtifactRepository) SaveOwned(ctx context.Context, ownerID, runID strin
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(tmpPath, finalPath); err != nil {
-		return err
+	if existing, readErr := os.ReadFile(finalPath); readErr == nil {
+		if !bytes.Equal(existing, raw) {
+			return fmt.Errorf("artifact %q already exists with different content", env.ID)
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return readErr
+	} else if err = os.Rename(tmpPath, finalPath); err != nil {
+		// Another writer may have published this exact stable artifact ID after
+		// our existence check. Accept only byte-identical content; on Windows,
+		// Rename cannot replace an existing destination, and recovery relies on
+		// treating the already-published file as the completed file step.
+		existing, readErr = os.ReadFile(finalPath)
+		if readErr != nil || !bytes.Equal(existing, raw) {
+			return fmt.Errorf("publish artifact file: %w", err)
+		}
 	}
 	record := ArtifactRecord{ID: env.ID, OwnerUserID: ownerID, RunID: runID, Type: env.Type, SchemaVersion: env.SchemaVersion, ParentID: env.ParentID, ContentHash: env.ContentHash, FilePath: finalPath}
 	if err := r.db.WithContext(ctx).Save(&record).Error; err != nil {

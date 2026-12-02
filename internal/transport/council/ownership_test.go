@@ -14,8 +14,8 @@ import (
 	"github.com/zeromicro/go-zero/rest/pathvar"
 )
 
-func withUser(request *http.Request, userID string) *http.Request {
-	return request.WithContext(context.WithValue(request.Context(), identityContextKey{}, rbac.Identity{UserID: userID}))
+func withUser(request *http.Request, userID string, permissions ...string) *http.Request {
+	return request.WithContext(context.WithValue(request.Context(), identityContextKey{}, rbac.Identity{UserID: userID, Permissions: permissions}))
 }
 
 func TestWorkspaceAndTaskResourcesAreScopedToAuthenticatedOwner(t *testing.T) {
@@ -24,14 +24,14 @@ func TestWorkspaceAndTaskResourcesAreScopedToAuthenticatedOwner(t *testing.T) {
 	createTask := routeHandler(t, api.Routes(), http.MethodPost, "/api/v1/tasks")
 	listWorkspaces := routeHandler(t, api.Routes(), http.MethodGet, "/api/v1/workspaces")
 	getTask := routeHandler(t, api.Routes(), http.MethodGet, "/api/v1/tasks/:id")
-	request := func(handler http.HandlerFunc, method, path, body, user string) *httptest.ResponseRecorder {
+	request := func(handler http.HandlerFunc, method, path, body, user string, permissions ...string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
-		req = withUser(req, user)
+		req = withUser(req, user, permissions...)
 		rec := httptest.NewRecorder()
 		handler(rec, req)
 		return rec
 	}
-	wsRec := request(createWorkspace, http.MethodPost, "/api/v1/workspaces", `{"root":"alice/repo"}`, "alice")
+	wsRec := request(createWorkspace, http.MethodPost, "/api/v1/workspaces", `{"root":"alice/repo"}`, "alice", "workspace:write")
 	require.Equal(t, http.StatusCreated, wsRec.Code)
 	wsID := `"id":"workspace-1"`
 	require.Contains(t, wsRec.Body.String(), wsID)

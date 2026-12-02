@@ -176,7 +176,7 @@ type TaskBridge interface {
 // aimodel.Service). Status is the aimodel workspace status ("ready"
 // when execution may target it).
 type ModelWorkspaceLookup interface {
-	ModelWorkspace(ctx context.Context, aiModelID string) (workspaceID, status string, err error)
+	ModelWorkspace(ctx context.Context, aiModelID, ownerID string) (workspaceID, status string, err error)
 }
 
 // ProfileProviderInvoker is an optional extension of ProviderInvoker:

@@ -3,6 +3,7 @@ package council
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 )
@@ -29,6 +30,10 @@ type Workflow struct {
 // EventHook receives runtime council events (currently council.slot_skipped)
 // for persistence by the caller.
 type EventHook func(eventType string, data map[string]any)
+
+// EventSink is scoped to one deliberate call. Returning an error stops the
+// workflow so a failed durable event write cannot be silently ignored.
+type EventSink func(eventType string, data map[string]any) error
 
 var (
 	// ErrJudgeUnavailable fails a run when the judge primary and every
@@ -62,7 +67,8 @@ func (w *Workflow) WithFailovers(judgeFailovers, redTeamFailovers []Seat) *Workf
 	return w
 }
 
-// SetEventHook registers the sink for council runtime events.
+// SetEventHook registers a legacy hook for direct Workflow callers. Shared
+// server workflows should use the per-invocation event sink method instead.
 func (w *Workflow) SetEventHook(hook EventHook) { w.onEvent = hook }
 
 // SetCouncilSnapshot records the resolved-configuration snapshot the run
@@ -73,17 +79,21 @@ func (w *Workflow) SetCouncilSnapshot(snapshot []byte) {
 
 func (w *Workflow) CouncilSnapshot() []byte { return w.snapshot }
 
-func (w *Workflow) emitSlotSkipped(role string, failure SeatFailure) {
-	if w.onEvent == nil {
-		return
-	}
-	w.onEvent("council.slot_skipped", map[string]any{
+func (w *Workflow) emitSlotSkipped(sink EventSink, role string, failure SeatFailure) error {
+	data := map[string]any{
 		"role":                role,
 		"ordinal":             failure.Seat.Ordinal,
 		"provider_profile_id": failure.Seat.ProfileID,
 		"model":               failure.Seat.Model,
 		"reason":              failure.Err.Error(),
-	})
+	}
+	if sink != nil {
+		return sink("council.slot_skipped", data)
+	}
+	if w.onEvent != nil {
+		w.onEvent("council.slot_skipped", data)
+	}
+	return nil
 }
 
 func (w *Workflow) Analyze(_ context.Context, requirement string) error {
@@ -108,7 +118,7 @@ func (w *Workflow) Deliberate(ctx context.Context, requirement string) (schema.E
 func (w *Workflow) DeliberateWithProgress(ctx context.Context, requirement string, progress func(WorkflowStage) error) (schema.ExecutionPlan, error) {
 	return w.deliberateProgress(ctx, schema.TaskBrief{Requirement: requirement}, func(stage string) error {
 		return progress(WorkflowStage(stage))
-	})
+	}, nil)
 }
 
 func (w *Workflow) DeliberateWithWorkspace(ctx context.Context, requirement string, files []schema.WorkspaceFile) (schema.ExecutionPlan, error) {
@@ -116,14 +126,20 @@ func (w *Workflow) DeliberateWithWorkspace(ctx context.Context, requirement stri
 }
 
 func (w *Workflow) DeliberateWithWorkspaceProgress(ctx context.Context, requirement string, files []schema.WorkspaceFile, progress Progress) (schema.ExecutionPlan, error) {
-	return w.deliberateProgress(ctx, schema.TaskBrief{Requirement: requirement, WorkspaceFiles: append([]schema.WorkspaceFile(nil), files...)}, progress)
+	return w.deliberateProgress(ctx, schema.TaskBrief{Requirement: requirement, WorkspaceFiles: append([]schema.WorkspaceFile(nil), files...)}, progress, nil)
+}
+
+// DeliberateWithWorkspaceProgressAndEvents runs with invocation-local event
+// persistence, avoiding mutation of a shared Workflow while other tasks run.
+func (w *Workflow) DeliberateWithWorkspaceProgressAndEvents(ctx context.Context, requirement string, files []schema.WorkspaceFile, progress Progress, sink EventSink) (schema.ExecutionPlan, error) {
+	return w.deliberateProgress(ctx, schema.TaskBrief{Requirement: requirement, WorkspaceFiles: append([]schema.WorkspaceFile(nil), files...)}, progress, sink)
 }
 
 func (w *Workflow) deliberate(ctx context.Context, brief schema.TaskBrief) (schema.ExecutionPlan, error) {
-	return w.deliberateProgress(ctx, brief, nil)
+	return w.deliberateProgress(ctx, brief, nil, nil)
 }
 
-func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrief, progress Progress) (schema.ExecutionPlan, error) {
+func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrief, progress Progress, sink EventSink) (schema.ExecutionPlan, error) {
 	requirement := brief.Requirement
 	if err := w.Analyze(ctx, requirement); err != nil {
 		return schema.ExecutionPlan{}, err
@@ -135,7 +151,9 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 	}
 	proposals, failures, err := w.Engine.ProposeWithFailures(ctx, brief, w.Proposers)
 	for _, failure := range failures {
-		w.emitSlotSkipped("proposer", failure)
+		if err := w.emitSlotSkipped(sink, "proposer", failure); err != nil {
+			return schema.ExecutionPlan{}, fmt.Errorf("persist proposer failure event: %w", err)
+		}
 	}
 	if err != nil {
 		return schema.ExecutionPlan{}, err
@@ -150,7 +168,9 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 		var reviewFailures []SeatFailure
 		reviews, reviewFailures, err = w.Engine.ReviewWithFailures(ctx, proposals, w.Reviewers)
 		for _, failure := range reviewFailures {
-			w.emitSlotSkipped("reviewer", failure)
+			if err := w.emitSlotSkipped(sink, "reviewer", failure); err != nil {
+				return schema.ExecutionPlan{}, fmt.Errorf("persist reviewer failure event: %w", err)
+			}
 		}
 		if err != nil {
 			return schema.ExecutionPlan{}, err
@@ -161,7 +181,7 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 			}
 		}
 	}
-	decision, err := w.judgeWithFailover(ctx, proposals, reviews)
+	decision, err := w.judgeWithFailover(ctx, proposals, reviews, sink)
 	if err != nil {
 		return schema.ExecutionPlan{}, err
 	}
@@ -173,7 +193,7 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 	var report schema.RedTeamReport
 	redTeamSeats := w.redTeamSeats()
 	if len(redTeamSeats) > 0 {
-		generated, err := w.redTeamWithFailover(ctx, decision.Value, redTeamSeats)
+		generated, err := w.redTeamWithFailover(ctx, decision.Value, redTeamSeats, sink)
 		if err != nil {
 			return schema.ExecutionPlan{}, err
 		}
@@ -189,17 +209,18 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 
 // slotSkippedHook emits council.slot_skipped only when another seat follows,
 // matching the previous behavior where the final failure emitted nothing.
-func (w *Workflow) slotSkippedHook(role string) FailoverHook {
-	return func(failure SeatFailure, willFailover bool) {
+func (w *Workflow) slotSkippedHook(role string, sink EventSink) FailoverErrorHook {
+	return func(failure SeatFailure, willFailover bool) error {
 		if willFailover {
-			w.emitSlotSkipped(role, failure)
+			return w.emitSlotSkipped(sink, role, failure)
 		}
+		return nil
 	}
 }
 
-func (w *Workflow) judgeWithFailover(ctx context.Context, proposals []Generated[schema.Proposal], reviews []Generated[schema.PeerReview]) (Generated[schema.CouncilDecision], error) {
+func (w *Workflow) judgeWithFailover(ctx context.Context, proposals []Generated[schema.Proposal], reviews []Generated[schema.PeerReview], sink EventSink) (Generated[schema.CouncilDecision], error) {
 	seats := append([]Seat{w.Judge}, w.JudgeFailovers...)
-	decision, _, err := JudgeProposals(ctx, w.Engine, proposals, reviews, seats, OnSeatFailure(w.slotSkippedHook("judge")))
+	decision, _, err := JudgeProposals(ctx, w.Engine, proposals, reviews, seats, OnSeatFailureError(w.slotSkippedHook("judge", sink)))
 	return decision, err
 }
 
@@ -211,8 +232,8 @@ func (w *Workflow) redTeamSeats() []Seat {
 	return append(seats, w.RedTeamFailovers...)
 }
 
-func (w *Workflow) redTeamWithFailover(ctx context.Context, decision schema.CouncilDecision, seats []Seat) (Generated[schema.RedTeamReport], error) {
-	report, _, err := RedTeamDecision(ctx, w.Engine, decision, seats, OnSeatFailure(w.slotSkippedHook("red_team")))
+func (w *Workflow) redTeamWithFailover(ctx context.Context, decision schema.CouncilDecision, seats []Seat, sink EventSink) (Generated[schema.RedTeamReport], error) {
+	report, _, err := RedTeamDecision(ctx, w.Engine, decision, seats, OnSeatFailureError(w.slotSkippedHook("red_team", sink)))
 	return report, err
 }
 

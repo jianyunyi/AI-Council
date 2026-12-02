@@ -1,7 +1,9 @@
 package openai
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/aicouncil/aicouncil/internal/provider"
@@ -9,30 +11,35 @@ import (
 )
 
 type Config struct {
-	APIKey     string
-	BaseURL    string
-	Model      string
-	HTTPClient *http.Client
+	APIKey       string
+	BaseURL      string
+	Model        string
+	ProviderName string
+	HTTPClient   *http.Client
 }
 
 type Provider struct {
-	apiKey  string
-	baseURL string
-	model   string
-	client  *http.Client
+	apiKey       string
+	baseURL      string
+	model        string
+	providerName string
+	client       *http.Client
 }
 
 func New(cfg Config) *Provider {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = "https://api.openai.com/v1"
 	}
+	if cfg.ProviderName == "" {
+		cfg.ProviderName = "openai"
+	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
-	return &Provider{apiKey: cfg.APIKey, baseURL: cfg.BaseURL, model: cfg.Model, client: cfg.HTTPClient}
+	return &Provider{apiKey: cfg.APIKey, baseURL: cfg.BaseURL, model: cfg.Model, providerName: cfg.ProviderName, client: cfg.HTTPClient}
 }
 
-func (p *Provider) Name() string { return "openai" }
+func (p *Provider) Name() string { return p.providerName }
 
 type response struct {
 	ID     string `json:"id"`
@@ -57,8 +64,28 @@ func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider
 		input = append(input, map[string]string{"role": m.Role, "content": m.Content})
 	}
 	payload := map[string]any{"model": model, "input": input}
-	if req.Temperature != 0 {
+	if req.TemperatureSet || req.Temperature != 0 {
 		payload["temperature"] = req.Temperature
+	}
+	if req.MaxOutputTokens > 0 {
+		payload["max_output_tokens"] = req.MaxOutputTokens
+	}
+	if req.ReasoningEffort != "" {
+		payload["reasoning"] = map[string]string{"effort": req.ReasoningEffort}
+	}
+	if len(bytes.TrimSpace(req.JSONSchema)) != 0 {
+		name := req.JSONSchemaName
+		if name == "" {
+			name = "aicouncil_response"
+		}
+		payload["text"] = map[string]any{
+			"format": map[string]any{
+				"type":   "json_schema",
+				"name":   name,
+				"schema": json.RawMessage(req.JSONSchema),
+				"strict": true,
+			},
+		}
 	}
 	var out response
 	if err := httputil.DoJSON(ctx, p.client, http.MethodPost, httputil.Endpoint(p.baseURL, "responses"), p.apiKey, payload, &out, p.Name()); err != nil {

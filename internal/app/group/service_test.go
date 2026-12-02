@@ -34,14 +34,14 @@ func (f *fakeWS) ArchiveWorkspace(_ context.Context, id string) error {
 
 type fakeModels map[string]AIModelInfo
 
-func (f fakeModels) GetAIModel(_ context.Context, id string) (AIModelInfo, error) {
+func (f fakeModels) GetAIModel(_ context.Context, id, _ string) (AIModelInfo, error) {
 	if m, ok := f[id]; ok {
 		return m, nil
 	}
 	return AIModelInfo{}, ErrDirectoryNotFound
 }
 
-func (f fakeModels) FindAIModelByHandle(_ context.Context, h string) (AIModelInfo, error) {
+func (f fakeModels) FindAIModelByHandle(_ context.Context, h, _ string) (AIModelInfo, error) {
 	for _, m := range f {
 		if m.Handle == h {
 			return m, nil
@@ -50,7 +50,7 @@ func (f fakeModels) FindAIModelByHandle(_ context.Context, h string) (AIModelInf
 	return AIModelInfo{}, ErrDirectoryNotFound
 }
 
-func (f fakeModels) SearchAIModels(_ context.Context, _ string, _ int) ([]AIModelInfo, error) {
+func (f fakeModels) SearchAIModels(_ context.Context, _ string, _ int, _ string) ([]AIModelInfo, error) {
 	var out []AIModelInfo
 	for _, m := range f {
 		if m.Status == "active" {

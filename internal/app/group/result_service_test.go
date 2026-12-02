@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -735,5 +736,207 @@ func TestP9FactsFallback(t *testing.T) {
 	}
 	if !strings.Contains(sub.SummaryMD, "仅列出事实") {
 		t.Fatalf("facts summary = %q, want the facts-only marker", sub.SummaryMD)
+	}
+}
+
+func TestResultCommitRejectsStaleLeaseAndFailedEpoch(t *testing.T) {
+	ctx := context.Background()
+	e := newP9Env(t)
+	g := e.mkGroup(t)
+	rid := e.dispatchReq(t, g, "@claude-x fenced result")
+	e.execToFinish(t, g, rid, "SUCCEEDED")
+	sub, err := e.svc.results().LatestSubmission(ctx, rid)
+	if err != nil || sub == nil {
+		t.Fatalf("submission = %+v, err = %v", sub, err)
+	}
+	req, err := e.reqs.GetRequirement(ctx, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job store.GroupJobRecord
+	if err := e.db.Where("target_id = ?", sub.ID).Take(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	now := *e.clock
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-old", now, now.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("old claim: claimed = %v, err = %v", claimed, err)
+	}
+	old, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.reqs.FailOrRetryJob(ctx, old.ID, "worker-old", old.LeaseEpoch, now.Add(time.Second), 0, errBoom); err != nil {
+		t.Fatal(err)
+	}
+	handoffAt := now.Add(2 * time.Second)
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-new", handoffAt, handoffAt.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("replacement claim: claimed = %v, err = %v", claimed, err)
+	}
+	current, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arts []store.GroupArtifactRecord
+	if err := e.svc.rsCommit(ctx, req, sub, arts, "stale summary", nil, "facts", "", "worker-old", old, false); err == nil {
+		t.Fatal("stale running lease unexpectedly committed the result")
+	}
+	stillCollecting, err := e.svc.results().GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillCollecting.Status != SubCollecting {
+		t.Fatalf("submission status after stale commit = %q, want collecting", stillCollecting.Status)
+	}
+	stillExecuted, err := e.reqs.GetRequirement(ctx, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillExecuted.State != ReqExecuted {
+		t.Fatalf("requirement after stale commit = %q, want executed", stillExecuted.State)
+	}
+
+	if err := e.db.Model(&store.GroupJobRecord{}).Where("id = ?", job.ID).Update("max_attempts", current.Attempts).Error; err != nil {
+		t.Fatal(err)
+	}
+	state, err := e.reqs.FailOrRetryJob(ctx, current.ID, "worker-new", current.LeaseEpoch, handoffAt.Add(time.Second), 0, errBoom)
+	if err != nil || state != "failed" {
+		t.Fatalf("exhaust current epoch: state = %q, err = %v", state, err)
+	}
+	if err := e.svc.rsCommit(ctx, req, sub, arts, "stale finalizer", nil, "facts", "", "", old, true); err == nil {
+		t.Fatal("older failed epoch unexpectedly finalized the result")
+	}
+	if err := e.svc.requeueExpired(ctx); err != nil {
+		t.Fatalf("recovery scan could not finalize the failed result job: %v", err)
+	}
+	committed, err := e.svc.results().GetSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if committed.Status != SubSubmitted {
+		t.Fatalf("submission status = %q, want submitted", committed.Status)
+	}
+	req, err = e.reqs.GetRequirement(ctx, rid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.State != ReqResultSubmitted {
+		t.Fatalf("requirement state = %q, want result_submitted", req.State)
+	}
+	finalized, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalized.FinalizedAt == nil || finalized.LeaseEpoch != current.LeaseEpoch {
+		t.Fatalf("recovered job finalization = %+v, want current epoch finalized", finalized)
+	}
+}
+
+func TestResultCopyUpRetriesAndRepairsErrorManifest(t *testing.T) {
+	ctx := context.Background()
+	e := newP9Env(t)
+	g := e.mkGroup(t)
+	rid := e.dispatchReq(t, g, "@claude-x retry artifact copy")
+	taskID := e.execToFinish(t, g, rid, "SUCCEEDED")
+	e.seedArtifacts(taskID)
+	e.arts.mu.Lock()
+	e.arts.openFailures = 1
+	e.arts.mu.Unlock()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		e.drain(t)
+		req, err := e.reqs.GetRequirement(ctx, rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.State == ReqResultSubmitted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("requirement stuck in %s after artifact retry", req.State)
+		}
+		*e.clock = e.clock.Add(2 * time.Minute)
+	}
+
+	byName := resultArtifacts(t, e, rid)
+	if byName["report.md"].Status != "copied" {
+		t.Fatalf("report artifact after retry = %+v, want copied", byName["report.md"])
+	}
+	sub, err := e.svc.results().LatestSubmission(ctx, rid)
+	if err != nil || sub == nil {
+		t.Fatalf("latest submission = %+v, err = %v", sub, err)
+	}
+	rows, err := e.svc.results().ListArtifactsForSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, row := range rows {
+		if row.SourceArtifactID == "art-report" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("manifest rows for art-report = %d, want exactly one", count)
+	}
+}
+
+func TestSubmittedResultManifestIsImmutableAndHashBound(t *testing.T) {
+	ctx := context.Background()
+	e := newP9Env(t)
+	g := e.mkGroup(t)
+	rid := e.dispatchReq(t, g, "@claude-x immutable result")
+	taskID := e.execToFinish(t, g, rid, "SUCCEEDED")
+	e.seedArtifacts(taskID)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		e.drain(t)
+		req, err := e.reqs.GetRequirement(ctx, rid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if req.State == ReqResultSubmitted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("requirement stuck in %s", req.State)
+		}
+		*e.clock = e.clock.Add(2 * time.Minute)
+	}
+	sub, err := e.svc.results().LatestSubmission(ctx, rid)
+	if err != nil || sub == nil || sub.Status != SubSubmitted {
+		t.Fatalf("submission = %+v, err = %v", sub, err)
+	}
+	artifacts, err := e.svc.results().ListArtifactsForSubmission(ctx, sub.ID)
+	if err != nil || len(artifacts) == 0 {
+		t.Fatalf("artifacts = %d, err = %v", len(artifacts), err)
+	}
+	var report []AcceptanceReportItem
+	if err := json.Unmarshal(sub.AcceptanceReport, &report); err != nil {
+		t.Fatal(err)
+	}
+	if want := resultHash(sub, sub.SummaryMD, report, artifacts); sub.ResultHash != want {
+		t.Fatalf("stored result hash %s does not bind persisted manifest %s", sub.ResultHash, want)
+	}
+
+	late := &store.GroupArtifactRecord{ID: "late-artifact", GroupID: g.ID, RequirementID: rid,
+		SubmissionID: sub.ID, SourceArtifactID: "late-source", Cycle: sub.Cycle, Name: "late.txt",
+		Kind: "text", Status: "copied", SHA256: strings.Repeat("a", 64), CreatedAt: *e.clock}
+	if err := store.NewResultRepo(e.db).CreateArtifact(ctx, late); !errors.Is(err, store.ErrSubmissionNotOpen) {
+		t.Fatalf("late artifact insert error = %v, want immutable submission error", err)
+	}
+	if err := store.NewResultRepo(e.db).UpdateArtifact(ctx, artifacts[0].ID, map[string]any{"name": "tampered.txt"}); !errors.Is(err, store.ErrSubmissionNotOpen) {
+		t.Fatalf("late artifact update error = %v, want immutable submission error", err)
+	}
+	after, err := e.svc.results().ListArtifactsForSubmission(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(artifacts) || after[0].Name != artifacts[0].Name {
+		t.Fatalf("submitted artifact manifest changed: before=%+v after=%+v", artifacts, after)
+	}
+	current, err := e.svc.results().GetSubmission(ctx, sub.ID)
+	if err != nil || current.ResultHash != sub.ResultHash {
+		t.Fatalf("submission hash changed: current=%+v err=%v", current, err)
 	}
 }

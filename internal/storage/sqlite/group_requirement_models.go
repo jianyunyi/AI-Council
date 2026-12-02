@@ -13,19 +13,19 @@ import "time"
 // dispatched -> proposing -> proposed | proposal_failed | failed |
 // cancelled (P6 terminal states; review/execution states arrive in P7+).
 type GroupRequirementRecord struct {
-	ID                  string     `gorm:"primaryKey;size:64"`
-	GroupID             string     `gorm:"size:64;not null;index:idx_req_group_state,priority:1"`
-	AnchorMessageID     string     `gorm:"size:64;not null;index"`
-	RequestedByUserID   string     `gorm:"size:128;not null;index"`
-	RequestedByMemberID string     `gorm:"size:64;not null"`
-	AssigneeMemberID    string     `gorm:"size:64;not null;index"`
-	AssigneeAIModelID   string     `gorm:"size:64;not null;index"`
-	AssigneeHandle      string     `gorm:"size:64;not null"`
-	Title               string     `gorm:"size:200;not null"`
-	BodyMD              string     `gorm:"type:text;not null"`
-	AcceptanceJSON      []byte     `gorm:"type:blob"`
-	State               string     `gorm:"size:32;not null;index:idx_req_group_state,priority:2"`
-	CurrentProposalID   string     `gorm:"size:64"`
+	ID                  string `gorm:"primaryKey;size:64"`
+	GroupID             string `gorm:"size:64;not null;index:idx_req_group_state,priority:1"`
+	AnchorMessageID     string `gorm:"size:64;not null;index"`
+	RequestedByUserID   string `gorm:"size:128;not null;index"`
+	RequestedByMemberID string `gorm:"size:64;not null"`
+	AssigneeMemberID    string `gorm:"size:64;not null;index"`
+	AssigneeAIModelID   string `gorm:"size:64;not null;index"`
+	AssigneeHandle      string `gorm:"size:64;not null"`
+	Title               string `gorm:"size:200;not null"`
+	BodyMD              string `gorm:"type:text;not null"`
+	AcceptanceJSON      []byte `gorm:"type:blob"`
+	State               string `gorm:"size:32;not null;index:idx_req_group_state,priority:2"`
+	CurrentProposalID   string `gorm:"size:64"`
 	// P9: execution cycles. Cycle counts result submissions (1-based);
 	// CycleStartAttempt is the proposal attempt that opened the cycle.
 	// RevisionSource says which review stage sent the requirement back
@@ -35,9 +35,11 @@ type GroupRequirementRecord struct {
 	CycleStartAttempt int    `gorm:"not null;default:1"`
 	RevisionSource    string `gorm:"size:16;not null;default:''"`
 	CompletionOutcome string `gorm:"size:20;not null;default:''"`
-	FailureCode         string     `gorm:"size:64"`
-	FailureDetail       string     `gorm:"type:text"`
-	Version             int        `gorm:"not null;default:1"`
+	FailureCode       string `gorm:"size:64"`
+	FailureDetail     string `gorm:"type:text"`
+	Version           int    `gorm:"not null;default:1"`
+	// WorkflowGeneration fences stale proposal workers after a retry/revision.
+	WorkflowGeneration  int64      `gorm:"not null;default:0"`
 	CancelledByUserID   string     `gorm:"size:128"`
 	CancelledByMemberID string     `gorm:"size:64"`
 	CancelReason        string     `gorm:"type:text"`
@@ -76,23 +78,27 @@ func (RequirementProposalRecord) TableName() string { return "requirement_propos
 // crashed worker never strands a requirement. SerialKey serializes work:
 // at most one running job per (group, assignee) in P6.
 type GroupJobRecord struct {
-	ID             string     `gorm:"primaryKey;size:64"`
-	GroupID        string     `gorm:"size:64;not null;index:idx_job_claim,priority:1"`
-	RequirementID  string     `gorm:"size:64;not null;index"`
-	Kind           string     `gorm:"size:32;not null;index"`
-	TargetID       string     `gorm:"size:64"` // P7: review jobs carry the decision id
-	State          string     `gorm:"size:16;not null;index:idx_job_claim,priority:2"` // queued|running|done|failed|cancelled
-	SerialKey      string     `gorm:"size:128;not null;index"`
-	Priority       int        `gorm:"not null;default:0"`
-	Attempts       int        `gorm:"not null;default:0"`
-	MaxAttempts    int        `gorm:"not null;default:3"`
-	AvailableAt    time.Time  `gorm:"not null;index:idx_job_claim,priority:3"`
-	LeaseOwner     string     `gorm:"size:64"`
-	LeaseExpiresAt *time.Time `gorm:"index"`
-	LastError      string     `gorm:"type:text"`
-	CreatedAt      time.Time  `gorm:"not null"`
-	UpdatedAt      time.Time  `gorm:"not null"`
-	FinishedAt     *time.Time
+	ID            string `gorm:"primaryKey;size:64"`
+	GroupID       string `gorm:"size:64;not null;index:idx_job_claim,priority:1"`
+	RequirementID string `gorm:"size:64;not null;index"`
+	Kind          string `gorm:"size:32;not null;index"`
+	TargetID      string `gorm:"size:64"`                                         // P7: review jobs carry the decision id
+	State         string `gorm:"size:16;not null;index:idx_job_claim,priority:2"` // queued|running|done|failed|cancelled
+	SerialKey     string `gorm:"size:128;not null;index"`
+	Priority      int    `gorm:"not null;default:0"`
+	Attempts      int    `gorm:"not null;default:0"`
+	MaxAttempts   int    `gorm:"not null;default:3"`
+	// WorkflowGeneration binds proposal work to the requirement generation it serves.
+	WorkflowGeneration int64      `gorm:"not null;default:0"`
+	AvailableAt        time.Time  `gorm:"not null;index:idx_job_claim,priority:3"`
+	LeaseOwner         string     `gorm:"size:64"`
+	LeaseEpoch         int64      `gorm:"not null;default:0"`
+	LeaseExpiresAt     *time.Time `gorm:"index"`
+	LastError          string     `gorm:"type:text"`
+	CreatedAt          time.Time  `gorm:"not null"`
+	UpdatedAt          time.Time  `gorm:"not null"`
+	FinishedAt         *time.Time
+	FinalizedAt        *time.Time `gorm:"index"`
 }
 
 func (GroupJobRecord) TableName() string { return "group_jobs" }

@@ -10,10 +10,11 @@ import (
 const appDirectoryName = "AI-Council"
 
 type Config struct {
-	DataDir       string
-	LogDir        string
-	CouncilBinary string
-	RunnerBinary  string
+	DataDir               string
+	LogDir                string
+	CouncilBinary         string
+	RunnerBinary          string
+	AllowCommandExecution bool
 }
 
 func LoadConfig(env map[string]string) (Config, error) {
@@ -62,10 +63,11 @@ func LoadConfig(env map[string]string) (Config, error) {
 	}
 
 	return Config{
-		DataDir:       dataDir,
-		LogDir:        logDir,
-		CouncilBinary: councilBinary,
-		RunnerBinary:  runnerBinary,
+		DataDir:               dataDir,
+		LogDir:                logDir,
+		CouncilBinary:         councilBinary,
+		RunnerBinary:          runnerBinary,
+		AllowCommandExecution: getenv("AI_COUNCIL_ALLOW_COMMAND_EXECUTION") == "1",
 	}, nil
 }
 

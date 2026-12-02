@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -24,8 +25,8 @@ import (
 // never has to trust unverified bytes: ListTaskArtifacts surfaces the
 // recorded digest, Open goes through the verifying Load, and a record
 // without a digest would surface an empty SHA256 — which the group
-// service fails closed as digest_missing. No Part A save-path change
-// was needed.
+// service fails closed as digest_missing. Task verification artifacts
+// are additionally gated on the task's durable SUCCEEDED state.
 //
 // The bridge works on artifact ENVELOPE CONTENT (the JSON payload),
 // which is what ContentHash covers and what the copy-up copies.
@@ -87,6 +88,15 @@ func (b artifactBridge) ListTaskArtifacts(ctx context.Context, taskID string) ([
 	a.mu.Unlock()
 	out := make([]group.ArtifactMeta, 0, len(records))
 	for _, rec := range records {
+		if rec.Type == "runner.verification" {
+			visible, err := b.verificationArtifactVisible(ctx, rec.RunID)
+			if err != nil {
+				return nil, err
+			}
+			if !visible {
+				continue
+			}
+		}
 		// Size comes from the verified envelope content (Load checks
 		// the digest); a record that fails to load is skipped here —
 		// it simply never enters the manifest.
@@ -110,11 +120,39 @@ func (b artifactBridge) ListTaskArtifacts(ctx context.Context, taskID string) ([
 }
 
 func (b artifactBridge) Open(ctx context.Context, ref string) (io.ReadCloser, error) {
-	env, err := b.api.artifactRepo.Load(ctx, ref)
+	a := b.api
+	if a.db == nil || a.artifactRepo == nil {
+		return nil, errors.New("artifact store is unavailable")
+	}
+	var record storage.ArtifactRecord
+	if err := a.db.WithContext(ctx).First(&record, "id = ?", ref).Error; err != nil {
+		return nil, err
+	}
+	if record.Type == "runner.verification" {
+		visible, err := b.verificationArtifactVisible(ctx, record.RunID)
+		if err != nil {
+			return nil, err
+		}
+		if !visible {
+			return nil, errors.New("verification artifact is unavailable before task success")
+		}
+	}
+	env, err := a.artifactRepo.Load(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	return io.NopCloser(bytes.NewReader(env.Content)), nil
+}
+
+func (b artifactBridge) verificationArtifactVisible(ctx context.Context, taskID string) (bool, error) {
+	if taskID == "" || b.api.db == nil {
+		return false, nil
+	}
+	var task storage.TaskRecord
+	if err := b.api.db.WithContext(ctx).Select("state").First(&task, "id = ?", taskID).Error; err != nil {
+		return false, err
+	}
+	return task.State == "SUCCEEDED", nil
 }
 
 // Save stores a copied artifact as a new envelope owned by nobody
