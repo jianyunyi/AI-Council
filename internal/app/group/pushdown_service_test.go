@@ -243,6 +243,17 @@ func TestMirrorSuccessAndFailureCard(t *testing.T) {
 		}
 		return n
 	}
+	waitKindCount := func(gid, rid, kind string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if countKind(gid, rid, kind) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s cards = %d, want >= %d (timeout)", kind, countKind(gid, rid, kind), want)
+	}
 
 	// Success path.
 	g1 := e.mkGroup(t)
@@ -250,6 +261,9 @@ func TestMirrorSuccessAndFailureCard(t *testing.T) {
 	if _, err := e.svc.Approve(ctx, alice, g1.ID, r1.ID, ApproveInput{}); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the task in EXECUTING until the async mirror has recorded that
+	// phase; otherwise a fast completion may legitimately be its first sample.
+	waitKindCount(g1.ID, r1.ID, KindTaskStatus, 1)
 	e.bridge.finish("task_pd:"+r1.ID+":1", "SUCCEEDED")
 	e.waitState(t, g1.ID, r1.ID, ReqExecuted)
 	if n := countKind(g1.ID, r1.ID, KindTaskStatus); n < 2 {
