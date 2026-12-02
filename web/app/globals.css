@@ -741,3 +741,15 @@ table.management-table tbody tr:hover { background: var(--page-s3); }
 .result-acceptance li { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .result-artifacts { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
 .result-artifacts li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* ---------- Cost dashboard (Part B P10.2) ---------- */
+.group-ui .cost-panel { border-top: 1px solid var(--page-line); padding-top: .5rem; margin-top: .5rem; }
+.group-ui .cost-body { display: grid; gap: .5rem; margin-top: .5rem; }
+.group-ui .cost-body h4 { margin: .25rem 0 0; font-size: .875rem; }
+.group-ui .cost-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .375rem; font-size: .8125rem; }
+.group-ui .cost-list > li { background: var(--page-s2); border-radius: .375rem; padding: .25rem .5rem; }
+.group-ui .cost-label { font-weight: 500; }
+.group-ui .cost-figures { font-size: .8125rem; }
+.group-ui .cost-table td, .group-ui .cost-table th { white-space: nowrap; }
+.group-ui .cost-admin { display: grid; gap: .75rem; }
+.group-ui .cost-actions { display: flex; gap: .5rem; }

@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { removeMember, updateMember, type GroupRole, type MemberView } from '@/lib/api/groups'
 import AddMemberForm from './AddMemberForm'
+import { GroupCostPanel } from './GroupCostPanel'
 
 const ROLE_LABEL: Record<GroupRole, string> = {
   owner: '群主',
@@ -104,6 +105,7 @@ export default function MemberSidebar({
           )}
         </>
       )}
+      {myMemberId && <GroupCostPanel groupId={groupId} />}
     </aside>
   )
 }

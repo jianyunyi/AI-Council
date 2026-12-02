@@ -623,3 +623,61 @@ export async function listUsers(): Promise<UserSummary[] | null> {
 export function eventsUrl(groupId: string, afterSeq = 0): string {
   return `${apiBase()}/groups/${encodeURIComponent(groupId)}/events?after_seq=${afterSeq}`
 }
+
+// ---- P10.2: costs (read-only) ----
+export interface CostFigures {
+  calls: number;
+  error_calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  priced_calls: number;
+  usd?: number; // present only when priced
+}
+
+export interface CostLine extends CostFigures {
+  key: string;
+  label: string;
+  detail?: string;
+}
+
+export interface GroupCostReport {
+  group_id: string;
+  group_name: string;
+  from: string;
+  to: string;
+  totals: CostFigures;
+  by_model: CostLine[];
+  by_requirement: CostLine[];
+  requirements_truncated: boolean;
+  by_purpose: CostLine[];
+  budget: { token_cap: number; lifetime_tokens: number };
+}
+
+export interface AdminGroupCostRow extends CostFigures {
+  group_id: string;
+  name: string;
+  status: string;
+}
+
+export interface AdminGroupCostPage {
+  from: string;
+  to: string;
+  totals: CostFigures;
+  total_groups: number;
+  items: AdminGroupCostRow[];
+}
+
+function costQuery(p: Record<string, string | number | undefined>): string {
+  const qs = new URLSearchParams();
+  Object.entries(p).forEach(([k, v]) => v !== undefined && v !== "" && qs.set(k, String(v)));
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
+export const costsApi = {
+  group: (gid: string, w: { from?: string; to?: string } = {}): Promise<GroupCostReport> =>
+    call(request(`/groups/${encodeURIComponent(gid)}/costs${costQuery(w)}`)),
+  adminGroups: (p: { from?: string; to?: string; limit?: number; offset?: number } = {}): Promise<AdminGroupCostPage> =>
+    call(request(`/costs/groups${costQuery(p)}`)),
+};

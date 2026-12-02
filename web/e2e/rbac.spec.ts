@@ -47,7 +47,7 @@ test('administrator creates a reader role and user, then enforces disablement an
   await signIn(page, admin.subject, admin.password)
   await page.getByRole('link', {name: '用户与权限', exact: true}).click()
   await expect(page).toHaveURL(/\/admin\/users\/?$/)
-
+  // Since the create forms live in dialogs, open the role dialog first.
   await page.getByRole('button', {name: '＋ 新建角色', exact: true}).click()
   await page.getByLabel('角色名称', {exact: true}).fill(roleName)
   await page.getByRole('checkbox', {name: 'task:read', exact: true}).check()
@@ -65,6 +65,9 @@ test('administrator creates a reader role and user, then enforces disablement an
   await page.getByRole('button', {name: '创建用户', exact: true}).click()
   expect((await userCreated).status()).toBe(201)
   await expect(page.getByRole('row').filter({hasText: subject})).toBeVisible()
+  // The dialog closes on success, so the submitted password is no longer mounted.
+  await expect(page.getByLabel('初始密码', {exact: true})).toHaveCount(0)
+  // Reopening the form must not retain the submitted account or password.
   await page.getByRole('button', {name: '＋ 新建用户', exact: true}).click()
   await expect(page.getByLabel('账号', {exact: true})).toHaveValue('')
   await expect(page.getByLabel('初始密码', {exact: true})).toHaveValue('')

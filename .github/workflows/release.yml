@@ -20,6 +20,7 @@ jobs:
       RUNNER_TOKEN: synthetic-release-smoke-runner-token-0123456789
       AICOUNCIL_BACKUP_KEY: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       AICOUNCIL_APPROVAL_SIGNING_KEY: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+      PROVIDER_KEY_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
       TLS_CERT: /certs/validation.crt
       TLS_KEY: /certs/validation.key
       TLS_CERT_DIRECTORY: /tmp/aicouncil-certs
