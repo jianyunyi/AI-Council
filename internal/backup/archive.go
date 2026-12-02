@@ -25,11 +25,25 @@ type entry struct {
 	Size   int64  `json:"size"`
 }
 type manifest struct {
-	Version int     `json:"version"`
-	Entries []entry `json:"entries"`
+	Version   int     `json:"version"`
+	Entries   []entry `json:"entries"`
+	Workspace bool    `json:"workspace,omitempty"`
+	RunnerDB  bool    `json:"runnerDb,omitempty"`
 }
 
 func Create(dbPath, artifacts, output string, key []byte) error {
+	return create(dbPath, artifacts, "", "", output, key)
+}
+
+func CreateWithWorkspace(dbPath, artifacts, workspace, output string, key []byte) error {
+	return create(dbPath, artifacts, workspace, "", output, key)
+}
+
+func CreateWithWorkspaceAndRunnerDB(dbPath, artifacts, workspace, runnerDB, output string, key []byte) error {
+	return create(dbPath, artifacts, workspace, runnerDB, output, key)
+}
+
+func create(dbPath, artifacts, workspaceRoot, runnerDB, output string, key []byte) error {
 	if len(key) != 32 {
 		return errors.New("backup key must be 32 bytes")
 	}
@@ -41,6 +55,16 @@ func Create(dbPath, artifacts, output string, key []byte) error {
 	}
 	if st, err := os.Stat(artifacts); err != nil || !st.IsDir() {
 		return errors.New("artifact directory is required")
+	}
+	if workspaceRoot != "" {
+		if st, err := os.Stat(workspaceRoot); err != nil || !st.IsDir() {
+			return errors.New("workspace directory is required")
+		}
+	}
+	if runnerDB != "" {
+		if st, err := os.Stat(runnerDB); err != nil || !st.Mode().IsRegular() {
+			return errors.New("runner database file is required")
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(output), 0700); err != nil {
 		return err
@@ -115,8 +139,39 @@ func Create(dbPath, artifacts, output string, key []byte) error {
 			return add("artifacts/"+filepath.ToSlash(rel), p)
 		})
 	}
+	if err == nil && runnerDB != "" {
+		runnerSnapshot, snapshotErr := snapshotSQLite(runnerDB, filepath.Dir(output))
+		if snapshotErr != nil {
+			err = snapshotErr
+		} else {
+			defer os.Remove(runnerSnapshot)
+			err = add("runner.db", runnerSnapshot)
+		}
+	}
+	if err == nil && workspaceRoot != "" {
+		err = filepath.WalkDir(workspaceRoot, func(p string, d os.DirEntry, e error) error {
+			if e != nil {
+				return e
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("unsupported workspace file: %s", p)
+			}
+			rel, e := filepath.Rel(workspaceRoot, p)
+			if e != nil {
+				return e
+			}
+			return add("workspace/"+filepath.ToSlash(rel), p)
+		})
+	}
 	if err == nil {
-		b, _ := json.Marshal(manifest{1, entries})
+		version := 1
+		if workspaceRoot != "" {
+			version = 2
+		}
+		b, _ := json.Marshal(manifest{Version: version, Entries: entries, Workspace: workspaceRoot != "", RunnerDB: runnerDB != ""})
 		w, e := zw.Create("manifest.json")
 		if e != nil {
 			err = e
@@ -154,9 +209,36 @@ func Create(dbPath, artifacts, output string, key []byte) error {
 	return err
 }
 
+func snapshotSQLite(source, directory string) (string, error) {
+	tmp, err := os.CreateTemp(directory, ".aicouncil-snapshot-*.db")
+	if err != nil {
+		return "", err
+	}
+	snapshot := tmp.Name()
+	if err = tmp.Close(); err != nil {
+		os.Remove(snapshot)
+		return "", err
+	}
+	if err = os.Remove(snapshot); err != nil {
+		return "", err
+	}
+	quoted := strings.ReplaceAll(snapshot, "'", "''")
+	db, err := openSQLite(source)
+	if err != nil {
+		return "", err
+	}
+	_, err = db.Exec("VACUUM INTO '" + quoted + "'")
+	db.Close()
+	if err != nil {
+		os.Remove(snapshot)
+		return "", fmt.Errorf("sqlite snapshot: %w", err)
+	}
+	return snapshot, nil
+}
+
 func openSQLite(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
 
-func Restore(archive, destination string, key []byte) error {
+func Restore(archive, destination string, key []byte, requireWorkspace, requireRunnerDB bool) error {
 	if len(key) != 32 {
 		return errors.New("backup key must be 32 bytes")
 	}
@@ -226,8 +308,14 @@ func Restore(archive, destination string, key []byte) error {
 	if manifestData == nil {
 		return errors.New("backup manifest missing")
 	}
-	if e = json.Unmarshal(manifestData, &m); e != nil || m.Version != 1 {
+	if e = json.Unmarshal(manifestData, &m); e != nil || (m.Version != 1 && m.Version != 2) || (m.Workspace && m.Version != 2) {
 		return errors.New("invalid backup manifest")
+	}
+	if requireWorkspace && !m.Workspace {
+		return errors.New("backup does not contain a workspace snapshot")
+	}
+	if requireRunnerDB && !m.RunnerDB {
+		return errors.New("backup does not contain a runner database snapshot")
 	}
 	if len(files) != len(m.Entries) {
 		return errors.New("backup manifest entry count mismatch")
@@ -254,6 +342,11 @@ func Restore(archive, destination string, key []byte) error {
 			_ = os.RemoveAll(destination)
 		}
 	}()
+	if m.Workspace {
+		if e = os.MkdirAll(filepath.Join(destination, "workspace"), 0700); e != nil {
+			return e
+		}
+	}
 	for name, data := range files {
 		if name == "manifest.json" {
 			continue
@@ -266,15 +359,23 @@ func Restore(archive, destination string, key []byte) error {
 			return e
 		}
 	}
-	db, e := openSQLite(filepath.Join(destination, "council.db"))
-	if e != nil {
-		return e
-	}
-	var integrity string
-	e = db.QueryRow("PRAGMA integrity_check").Scan(&integrity)
-	db.Close()
-	if e != nil || integrity != "ok" {
-		return errors.New("restored database integrity check failed")
+	for _, databaseName := range []string{"council.db", "runner.db"} {
+		path := filepath.Join(destination, databaseName)
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			continue
+		} else if statErr != nil {
+			return statErr
+		}
+		db, openErr := openSQLite(path)
+		if openErr != nil {
+			return openErr
+		}
+		var integrity string
+		checkErr := db.QueryRow("PRAGMA integrity_check").Scan(&integrity)
+		db.Close()
+		if checkErr != nil || integrity != "ok" {
+			return fmt.Errorf("restored %s integrity check failed", databaseName)
+		}
 	}
 	success = true
 	return nil

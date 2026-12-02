@@ -28,7 +28,7 @@ services:
       - app
 
   web:
-    image: aicouncil-web:${AICOUNCIL_RELEASE_TAG:-local}
+    image: ${AICOUNCIL_IMAGE_NAMESPACE:-aicouncil}/aicouncil-web:${AICOUNCIL_RELEASE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.web
@@ -48,7 +48,7 @@ services:
       - app
 
   council:
-    image: aicouncil-council:${AICOUNCIL_RELEASE_TAG:-local}
+    image: ${AICOUNCIL_IMAGE_NAMESPACE:-aicouncil}/aicouncil-council:${AICOUNCIL_RELEASE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.council
@@ -99,8 +99,20 @@ services:
       - app
       - egress
 
+  backup:
+    image: ${AICOUNCIL_IMAGE_NAMESPACE:-aicouncil}/aicouncil-council:${AICOUNCIL_RELEASE_TAG:-local}
+    entrypoint: ["/aicouncil-admin"]
+    profiles: [maintenance]
+    environment:
+      AICOUNCIL_BACKUP_KEY: ${AICOUNCIL_BACKUP_KEY:?set AICOUNCIL_BACKUP_KEY}
+    volumes:
+      - council-data:/app/.data
+      - runner-data:/runner-data
+      - ${WORKSPACE_DIRECTORY:-../workspaces}:/workspace:ro
+      - ${BACKUP_DIRECTORY:-../.data/backups}:/backups
+
   runner:
-    image: aicouncil-runner:${AICOUNCIL_RELEASE_TAG:-local}
+    image: ${AICOUNCIL_IMAGE_NAMESPACE:-aicouncil}/aicouncil-runner:${AICOUNCIL_RELEASE_TAG:-local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile.runner

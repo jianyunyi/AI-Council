@@ -1,12 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$EnvFile = (Join-Path $PSScriptRoot '.env'),
+    [string]$EnvFile,
     [ValidateRange(0, 3600)]
     [int]$TimeoutSeconds = 180
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $EnvFile) { $EnvFile = Join-Path $PSScriptRoot '.env' }
 $compose = Join-Path $PSScriptRoot 'docker-compose.yml'
+$composeArgs = @('--project-directory', $PSScriptRoot, '--env-file', $EnvFile, '-f', $compose)
 $settings = @{}
 foreach ($line in Get-Content -LiteralPath $EnvFile) {
     if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
@@ -31,7 +33,7 @@ $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 do {
     $containersHealthy = $true
     foreach ($service in @('runner', 'council', 'web')) {
-        $ids = @(& docker compose --env-file $EnvFile -f $compose ps -q $service)
+        $ids = @(& docker compose @composeArgs ps -q $service)
         if ($LASTEXITCODE -ne 0 -or $ids.Count -ne 1) {
             $containersHealthy = $false
             continue

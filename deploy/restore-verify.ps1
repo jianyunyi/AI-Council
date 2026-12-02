@@ -1,25 +1,34 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Archive,
-    [string]$EnvFile = (Join-Path $PSScriptRoot '.env'),
-    [string]$ComposeFile = (Join-Path $PSScriptRoot 'docker-compose.yml')
+    [Parameter(Mandatory = $true)]
+    [string]$Archive,
+    [string]$EnvFile
 )
 $ErrorActionPreference = 'Stop'
-if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw "Backup archive not found: $Archive" }
-if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) { throw "Environment file not found: $EnvFile" }
-$backupKey = $null
-Get-Content -LiteralPath $EnvFile | ForEach-Object {
-    if ($_ -match '^\s*([^#\s][^=]*)=(.*)$' -and $Matches[1].Trim() -eq 'AICOUNCIL_BACKUP_KEY') { $backupKey = $Matches[2].Trim() }
+if (-not $EnvFile) { $EnvFile = Join-Path $PSScriptRoot '.env' }
+if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'Backup archive was not found.' }
+if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) { throw 'Environment file was not found.' }
+$settings = @{}
+foreach ($line in Get-Content -LiteralPath $EnvFile) {
+    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $settings[$Matches[1]] = $Matches[2].Trim().Trim([char]34).Trim([char]39) }
 }
-if ($backupKey -notmatch '^[0-9a-fA-F]{64}$') { throw 'AICOUNCIL_BACKUP_KEY must be a 64-character hex key in deploy.env' }
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'Docker CLI is required to verify a backup against the Compose service image' }
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$archiveName = [System.IO.Path]::GetFileName($Archive)
-$containerArchive = "/app/.data/backups/restore-input-$stamp-$archiveName"
-$destination = "/app/.data/restore-drills/$stamp"
-$composeArgs = @('--env-file', $EnvFile, '-f', $ComposeFile)
-& docker compose @composeArgs cp (Resolve-Path -LiteralPath $Archive).Path "council:$containerArchive"
-if ($LASTEXITCODE -ne 0) { throw "Copying archive into council volume failed with exit code $LASTEXITCODE" }
-& docker compose @composeArgs exec -T council /aicouncil-admin restore --in $containerArchive --dest $destination
-if ($LASTEXITCODE -ne 0) { throw "Restore verification failed with exit code $LASTEXITCODE" }
-Write-Output "Restore verified in isolated Compose volume directory: $destination"
+if (Test-Path 'Env:BACKUP_DIRECTORY') { $settings['BACKUP_DIRECTORY'] = $env:BACKUP_DIRECTORY }
+$root = Split-Path $PSScriptRoot -Parent
+$deploymentState = Join-Path $root '.data/deployments/current.json'
+if (-not (Test-Path 'Env:AICOUNCIL_RELEASE_TAG') -and (Test-Path -LiteralPath $deploymentState -PathType Leaf)) {
+    $activeTag = (Get-Content -LiteralPath $deploymentState -Raw | ConvertFrom-Json).releaseTag
+    if ($activeTag -match '^v\d+\.\d+\.\d+$') { $env:AICOUNCIL_RELEASE_TAG = $activeTag }
+}
+$backupDirectory = $settings['BACKUP_DIRECTORY']
+if ([string]::IsNullOrWhiteSpace($backupDirectory)) { $backupDirectory = '../.data/backups' }
+if (-not [IO.Path]::IsPathRooted($backupDirectory)) { $backupDirectory = Join-Path $PSScriptRoot $backupDirectory }
+$backupDirectory = [IO.Path]::GetFullPath($backupDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+$archivePath = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $Archive).Path)
+if (-not $archivePath.StartsWith($backupDirectory + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Restore verification archive must be stored in BACKUP_DIRECTORY.' }
+$compose = Join-Path $PSScriptRoot 'docker-compose.yml'
+$composeArgs = @('--project-directory', $PSScriptRoot, '--env-file', $EnvFile, '-f', $compose)
+$containerArchive = '/backups/' + [IO.Path]::GetFileName($archivePath)
+$destination = '/tmp/.restore-verify-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+& docker compose @composeArgs --profile maintenance run --rm --no-deps backup restore --in $containerArchive --dest $destination --require-workspace --require-runner-db
+if ($LASTEXITCODE -ne 0) { throw 'Isolated restore verification failed.' }
+Write-Output 'Encrypted backup restored and checked in a disposable container.'

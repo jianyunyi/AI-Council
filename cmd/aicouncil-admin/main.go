@@ -29,6 +29,8 @@ func run(args []string) error {
 		f := flag.NewFlagSet("backup", flag.ContinueOnError)
 		db := f.String("db", ".data/council.db", "SQLite database")
 		art := f.String("artifacts", ".data/artifacts", "artifact directory")
+		workspace := f.String("workspace", "", "workspace root to include in the encrypted snapshot")
+		runnerDB := f.String("runner-db", "", "Runner idempotency database to include in the encrypted snapshot")
 		out := f.String("out", "", "new encrypted archive path")
 		if e = f.Parse(args[1:]); e != nil {
 			return e
@@ -36,15 +38,23 @@ func run(args []string) error {
 		if *out == "" {
 			return errors.New("--out is required")
 		}
+		if *workspace != "" && *runnerDB != "" {
+			return backup.CreateWithWorkspaceAndRunnerDB(*db, *art, *workspace, *runnerDB, *out, key)
+		}
+		if *workspace != "" {
+			return backup.CreateWithWorkspace(*db, *art, *workspace, *out, key)
+		}
 		return backup.Create(*db, *art, *out, key)
 	case "restore":
 		f := flag.NewFlagSet("restore", flag.ContinueOnError)
 		in := f.String("in", "", "encrypted archive")
 		dest := f.String("dest", "", "new isolated directory")
+		requireWorkspace := f.Bool("require-workspace", false, "reject archives without a workspace snapshot")
+		requireRunnerDB := f.Bool("require-runner-db", false, "reject archives without a Runner database snapshot")
 		if e = f.Parse(args[1:]); e != nil {
 			return e
 		}
-		return backup.Restore(*in, *dest, key)
+		return backup.Restore(*in, *dest, key, *requireWorkspace, *requireRunnerDB)
 	default:
 		return errors.New("usage: aicouncil-admin backup|restore [flags]")
 	}

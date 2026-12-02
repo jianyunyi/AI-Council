@@ -28,7 +28,7 @@ func TestEncryptedBackupRestore(t *testing.T) {
 		t.Fatal(e)
 	}
 	dest := filepath.Join(root, "restore")
-	if e = Restore(archive, dest, key); e != nil {
+	if e = Restore(archive, dest, key, false, false); e != nil {
 		t.Fatal(e)
 	}
 	if b, e := os.ReadFile(filepath.Join(dest, "artifacts", "run", "result.json")); e != nil || string(b) != `{"ok":true}` {
@@ -45,7 +45,7 @@ func TestEncryptedBackupRestore(t *testing.T) {
 	if got != "restored" {
 		t.Fatal(got)
 	}
-	if e = Restore(archive, dest, key); e == nil {
+	if e = Restore(archive, dest, key, false, false); e == nil {
 		t.Fatal("overwrote destination")
 	}
 }
@@ -70,7 +70,7 @@ func TestRestoreRejectsWrongKey(t *testing.T) {
 	if e = Create(dbPath, art, archive, key); e != nil {
 		t.Fatal(e)
 	}
-	if e = Restore(archive, filepath.Join(root, "out"), bad); e == nil {
+	if e = Restore(archive, filepath.Join(root, "out"), bad, false, false); e == nil {
 		t.Fatal("accepted wrong key")
 	}
 }
