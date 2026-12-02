@@ -16,6 +16,13 @@ $compose=Get-Content (Join-Path $root 'docker-compose.yml') -Raw
 if([regex]::Matches($compose,'image:\s+\$\{AICOUNCIL_IMAGE_NAMESPACE:-aicouncil\}/aicouncil-(web|council|runner):\$\{AICOUNCIL_RELEASE_TAG:-local\}').Count -ne 4){throw 'Application and maintenance images must use a namespace and immutable release tag.'}
 $workflow=Get-Content (Join-Path (Split-Path $root -Parent) '.github/workflows/release.yml') -Raw
 if(!$workflow.Contains('github.ref_name') -or !$workflow.Contains('github.sha') -or $workflow.Contains('workflow_dispatch') -or !$workflow.Contains('uses: ./.github/workflows/ci.yml')){throw 'Release workflow must validate, then publish version and commit tags only from release tags.'}
+$smoke=Get-Content (Join-Path $root 'smoke-test.ps1') -Raw
+$moduleImport=$smoke.IndexOf('Import-Module Microsoft.PowerShell.Utility')
+$sessionType=$smoke.IndexOf('[Microsoft.PowerShell.Commands.WebRequestSession]')
+if($moduleImport -lt 0 -or $sessionType -lt 0 -or $moduleImport -gt $sessionType){throw 'Smoke tests must load PowerShell utility commands before creating a web request session.'}
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
+$session=[Microsoft.PowerShell.Commands.WebRequestSession]::new()
+if($null -eq $session){throw 'PowerShell utility module did not create a web request session.'}
 Write-Output 'Deployment script contracts passed.'
 & (Join-Path $PSScriptRoot 'preflight-contract.ps1')
 & (Join-Path $PSScriptRoot 'health-contract.ps1')

@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 $base = $BaseUrl.TrimEnd('/')
 $session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
 $webArgs = @{ WebSession=$session; TimeoutSec=15 }
