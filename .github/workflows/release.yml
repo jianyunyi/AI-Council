@@ -30,8 +30,6 @@ jobs:
       WORKSPACE_DIRECTORY: /tmp/aicouncil-workspaces
       BACKUP_DIRECTORY: /tmp/aicouncil-backups
       PUBLIC_BASE_URL: https://localhost
-      GITHUB_OAUTH_CLIENT_ID: release-smoke-client
-      GITHUB_OAUTH_CLIENT_SECRET: synthetic-release-smoke-client-secret
     steps:
       - uses: actions/checkout@v4
       - name: Reject non-production release tags

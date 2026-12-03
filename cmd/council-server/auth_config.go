@@ -57,13 +57,13 @@ func migrateLegacyOwnership(ctx context.Context, db *gorm.DB, bootstrapSubject s
 }
 
 func configuredOAuth(db *gorm.DB, getenv func(string) string) (*oauthsvc.Service, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/")
 	githubID, githubSecret := getenv("GITHUB_OAUTH_CLIENT_ID"), getenv("GITHUB_OAUTH_CLIENT_SECRET")
 	googleID, googleSecret := getenv("GOOGLE_OAUTH_CLIENT_ID"), getenv("GOOGLE_OAUTH_CLIENT_SECRET")
-	if githubID == "" && githubSecret == "" && googleID == "" && googleSecret == "" && baseURL == "" {
+	if githubID == "" && githubSecret == "" && googleID == "" && googleSecret == "" {
 		return nil, nil
 	}
-	if baseURL == "" || ((githubID == "") != (githubSecret == "")) || ((googleID == "") != (googleSecret == "")) || (githubID == "" && googleID == "") {
+	baseURL := strings.TrimRight(strings.TrimSpace(getenv("PUBLIC_BASE_URL")), "/")
+	if baseURL == "" || ((githubID == "") != (githubSecret == "")) || ((googleID == "") != (googleSecret == "")) {
 		return nil, errors.New("configure PUBLIC_BASE_URL and complete client ID/secret pairs for at least one OAuth provider")
 	}
 	parsed, err := url.Parse(baseURL)

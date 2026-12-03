@@ -68,6 +68,13 @@ func TestConfiguredOAuthRequiresCompleteCredentialsAndHTTPSBaseURL(t *testing.T)
 	require.False(t, service.Enabled("google"))
 }
 
+func TestConfiguredOAuthAllowsPublicBaseURLWithoutProvider(t *testing.T) {
+	values := map[string]string{"PUBLIC_BASE_URL": "https://council.example"}
+	service, err := configuredOAuth(nil, func(key string) string { return values[key] })
+	require.NoError(t, err)
+	require.Nil(t, service)
+}
+
 func TestConfiguredOAuthRejectsIncompleteProviderPair(t *testing.T) {
 	values := map[string]string{
 		"PUBLIC_BASE_URL":        "https://council.example",
