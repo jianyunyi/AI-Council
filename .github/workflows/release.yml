@@ -83,6 +83,18 @@ jobs:
         run: |
           docker compose -p aicouncil-release -f deploy/docker-compose.yml pull
           docker compose -p aicouncil-release -f deploy/docker-compose.yml up -d --no-build
+      - name: Verify fresh-install backup and restore
+        shell: pwsh
+        env:
+          COMPOSE_PROJECT_NAME: aicouncil-release
+        run: |
+          $envFile = Join-Path $env:RUNNER_TEMP 'aicouncil-release-smoke.env'
+          $null = New-Item -ItemType File -Path $envFile
+          $archive = Join-Path $env:BACKUP_DIRECTORY 'fresh-install.aicb'
+          ./deploy/backup.ps1 -EnvFile $envFile -OutputPath $archive
+          ./deploy/restore-verify.ps1 -EnvFile $envFile -Archive $archive
+          docker compose -p aicouncil-release -f deploy/docker-compose.yml up -d --no-build --wait
+          if ($LASTEXITCODE -ne 0) { throw 'Release smoke stack failed to recover after backup.' }
       - name: Smoke published release
         shell: pwsh
         run: >-

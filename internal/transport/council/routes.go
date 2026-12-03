@@ -110,6 +110,10 @@ type approvalRequest struct {
 func NewAPI() *API {
 	return &API{tasks: map[string]*task{}, workspaces: map[string]workspace{}, metrics: metrics.New()}
 }
+
+// DefaultArtifactRoot is relative to the Council process working directory.
+const DefaultArtifactRoot = ".data/artifacts"
+
 func NewPersistentAPI(db *gorm.DB) *API {
 	a := NewAPI()
 	a.db = db
@@ -124,7 +128,7 @@ func NewPersistentAPI(db *gorm.DB) *API {
 	a.workspaceAccess = workspaceaccess.New(db)
 	a.eventRepo = sqlite.NewEventRepository(db)
 	a.approvalRepo = sqlite.NewApprovalRepository(db)
-	a.artifactRepo = sqlite.NewArtifactRepository(db, ".data/artifacts")
+	a.artifactRepo = sqlite.NewArtifactRepository(db, DefaultArtifactRoot)
 	var rows []sqlite.TaskRecord
 	_ = db.Find(&rows).Error
 	var workspaceRows []sqlite.WorkspaceRecord

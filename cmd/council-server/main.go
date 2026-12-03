@@ -67,6 +67,9 @@ func main() {
 	if err := migrateLegacyOwnership(context.Background(), db, auth.BootstrapSubject); err != nil {
 		panic(err)
 	}
+	if err := os.MkdirAll(transport.DefaultArtifactRoot, 0o700); err != nil {
+		panic(fmt.Errorf("initialize artifact directory: %w", err))
+	}
 	api := transport.NewPersistentAPI(db)
 	var providerKeyService *providerkeysvc.Service
 	if rawKey := os.Getenv("PROVIDER_KEY_ENCRYPTION_KEY"); rawKey != "" {
