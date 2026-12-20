@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	appTask "github.com/aicouncil/aicouncil/internal/app/task"
 	councilengine "github.com/aicouncil/aicouncil/internal/council"
@@ -51,6 +50,10 @@ func main() {
 	if err := auth.validate(); err != nil {
 		panic(err)
 	}
+	limits, err := councilLimitsFromEnv(os.Getenv)
+	if err != nil {
+		panic(err)
+	}
 
 	host, port, err := splitListenAddress(*listen)
 	if err != nil {
@@ -84,7 +87,7 @@ func main() {
 		providerKeyService = keyService
 		api.WithProviderKeys(keyService)
 	}
-	if workflow := configuredWorkflow(api.Metrics()); workflow != nil {
+	if workflow := configuredWorkflow(api.Metrics(), limits); workflow != nil {
 		api.WithCouncil(workflow)
 	}
 	if providerKeyService != nil && rbacService != nil {
@@ -108,9 +111,9 @@ func main() {
 				credentials[profile.Provider] = modelCredential{Key: secret, Model: profile.Model, BaseURL: profile.BaseURL}
 			}
 			if len(credentials) == 0 {
-				return configuredWorkflow(api.Metrics()), nil
+				return configuredWorkflow(api.Metrics(), limits), nil
 			}
-			return configuredWorkflowFor(credentials, api.Metrics()), nil
+			return configuredWorkflowFor(credentials, api.Metrics(), limits), nil
 		})
 	}
 	var runnerConn *grpc.ClientConn
@@ -253,7 +256,7 @@ func runnerAuthInterceptor(token string) grpc.UnaryClientInterceptor {
 	}
 }
 
-func configuredWorkflow(collector *metrics.Metrics) *councilengine.Workflow {
+func configuredWorkflow(collector *metrics.Metrics, limits councilengine.Limits) *councilengine.Workflow {
 	credentials := make(map[string]modelCredential)
 	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 		credentials["openai"] = modelCredential{Key: key, Model: envOr("OPENAI_MODEL", "gpt-4o")}
@@ -264,7 +267,7 @@ func configuredWorkflow(collector *metrics.Metrics) *councilengine.Workflow {
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		credentials["anthropic"] = modelCredential{Key: key, Model: envOr("ANTHROPIC_MODEL", "claude-3-5-sonnet")}
 	}
-	return configuredWorkflowFor(credentials, collector)
+	return configuredWorkflowFor(credentials, collector, limits)
 }
 
 type modelCredential struct {
@@ -273,7 +276,7 @@ type modelCredential struct {
 	BaseURL string
 }
 
-func configuredWorkflowFor(credentials map[string]modelCredential, collector *metrics.Metrics) *councilengine.Workflow {
+func configuredWorkflowFor(credentials map[string]modelCredential, collector *metrics.Metrics, limits councilengine.Limits) *councilengine.Workflow {
 	items := make([]provider.ModelProvider, 0, len(credentials))
 	seats := make([]councilengine.Seat, 0, len(credentials))
 	for _, name := range []string{"openai", "deepseek", "anthropic"} {
@@ -296,7 +299,7 @@ func configuredWorkflowFor(credentials map[string]modelCredential, collector *me
 		return nil
 	}
 	registry := provider.NewRegistry(items...)
-	engine := councilengine.NewEngine(registry, nil, councilengine.Limits{Timeout: 2 * time.Minute})
+	engine := councilengine.NewEngine(registry, nil, limits)
 	// Use separate role identities even when a deployment configures one vendor.
 	proposers := append([]councilengine.Seat(nil), seats...)
 	reviewers := append([]councilengine.Seat(nil), seats...)

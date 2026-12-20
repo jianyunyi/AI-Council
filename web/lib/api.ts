@@ -17,7 +17,9 @@ export async function request<T>(path:string,init:RequestInit={}):Promise<T>{
  let body:Envelope<T>|undefined
  try{body=JSON.parse(raw) as Envelope<T>}catch{}
  if(!res.ok||body?.error){
-  const error=new ApiError(res.status,body?.error?.code??'http_error',(body?.error?.message??raw.trim())||`request failed: ${res.status}`,body?.error?.fields)
+  const fallback = res.status === 401 ? '请先登录后再试。' : `暂时无法访问服务（HTTP ${res.status}），请检查服务连接。`
+  const plain = !body && raw.length <= 200 && !/[<>]/.test(raw) && res.headers.get('content-type')?.startsWith('text/plain')
+  const error=new ApiError(res.status,body?.error?.code??'http_error',body?.error?.message||(plain && raw.trim())||fallback,body?.error?.fields)
   if(res.status===401)unauthorizedListeners.forEach(listener=>listener())
   throw error
  }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	appTask "github.com/aicouncil/aicouncil/internal/app/task"
 	"github.com/aicouncil/aicouncil/internal/council"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/provider"
@@ -67,13 +69,14 @@ func TestProductionLifecycle(t *testing.T) {
 			&lifecycleProvider{name: "proposer", values: []any{schema.Proposal{ID: "proposal-1"}}},
 			&lifecycleProvider{name: "reviewer", values: []any{schema.PeerReview{Verdict: "approve"}}},
 			&lifecycleProvider{name: "judge", values: []any{schema.CouncilDecision{Plan: plan}}},
-			&lifecycleProvider{name: "red-team", values: []any{schema.RedTeamReport{}}},
+			&lifecycleProvider{name: "red-team", values: []any{schema.RedTeamReport{Blocking: []string{}, NonBlocking: []string{}, Recommendation: "proceed"}}},
 		), nil, council.Limits{}),
 		[]council.Seat{{ID: "proposer", Provider: "proposer", Model: "test"}},
 		[]council.Seat{{ID: "reviewer", Provider: "reviewer", Model: "test"}},
 		council.Seat{ID: "judge", Provider: "judge", Model: "test"},
 		council.Seat{ID: "red-team", Provider: "red-team", Model: "test"},
 	)
+	require.Implements(t, (*appTask.ProgressingWorkspaceCouncilPort)(nil), workflow)
 
 	auth := rbac.New(councilDB)
 	adminToken, err := auth.BootstrapAdmin(ctx, "admin", "admin-e2e-password", time.Hour)
@@ -123,6 +126,17 @@ func TestProductionLifecycle(t *testing.T) {
 	startedData := e2eData(t, started)
 	approvalHash := startedData["approval_hash"].(string)
 	require.Equal(t, "AWAITING_APPROVAL", startedData["state"])
+	var stageEvents []sqlite.EventRecord
+	require.NoError(t, councilDB.Where("run_id = ? AND type = ?", taskID, "state.changed").Order("sequence").Find(&stageEvents).Error)
+	var states []string
+	for _, event := range stageEvents {
+		var data struct {
+			State string `json:"state"`
+		}
+		require.NoError(t, json.Unmarshal(event.Data, &data))
+		states = append(states, data.State)
+	}
+	require.Equal(t, []string{"ANALYZING", "PROPOSING", "REVIEWING", "JUDGING", "REDTEAM", "AWAITING_APPROVAL"}, states)
 
 	approved := e2eCallAs(t, api, auth, "owner-e2e-token", http.MethodPost, "/api/v1/tasks/"+taskID+"/approve", e2eJSON(t, map[string]any{"plan_version": 1, "approval_hash": approvalHash}))
 	require.Equal(t, http.StatusOK, approved.Code)

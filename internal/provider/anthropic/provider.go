@@ -59,8 +59,9 @@ func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider
 	for _, item := range out.Content {
 		content += item.Text
 	}
+	resp := provider.Response{Content: []byte(content), ProviderRequestID: out.ID, Usage: provider.Usage{InputTokens: out.Usage.InputTokens, OutputTokens: out.Usage.OutputTokens}}
 	if content == "" {
-		return provider.Response{}, &provider.APIError{Provider: p.Name(), Kind: provider.ErrInvalidOutput, Message: "response contained no text"}
+		return resp, &provider.APIError{Provider: p.Name(), Kind: provider.ErrInvalidOutput, Message: "response contained no text"}
 	}
-	return provider.Response{Content: []byte(content), ProviderRequestID: out.ID, Usage: provider.Usage{InputTokens: out.Usage.InputTokens, OutputTokens: out.Usage.OutputTokens}}, nil
+	return resp, nil
 }

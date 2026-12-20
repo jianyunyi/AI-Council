@@ -53,6 +53,11 @@ export default function UserManagementPage(){
  useEffect(()=>{if(auth.status==='authenticated'&&allowed&&!revoked)void load()},[allowed,auth.status,load,revoked])
  useEffect(()=>{if(auth.status!=='authenticated'||!allowed){setUsers([]);setRoles([]);setPermissions([]);clearSensitiveEditors()}},[allowed,auth.status,clearSensitiveEditors])
 
+ useEffect(() => {
+   const panel = editingUser ? 'edit-user-title' : editingRole ? 'edit-role-title' : null
+   if (panel) document.getElementById(panel)?.closest('section')?.scrollIntoView?.({block:'start'})
+ }, [editingUser?.subject, editingRole?.name])
+
  const permissionNames=useMemo(()=>permissions.map(item=>item.name),[permissions])
  async function addUser(event:FormEvent){
   event.preventDefault();setBusy('create-user');setError('');setNotice('')
@@ -64,14 +69,14 @@ export default function UserManagementPage(){
   try{const role=await createRole({name:roleName.trim(),permissions:rolePermissions});setRoles(current=>[...current,role].sort((a,b)=>a.name.localeCompare(b.name)));setRoleName('');setRolePermissions([]);setNotice(`角色 ${role.name} 已创建。`)}
   catch(reason){setError(message(reason,'角色创建失败'))}finally{setBusy('')}
  }
- function openUser(user:ManagedUser){setEditingUser(user);setEditRoles(user.roles);setEditPassword('')}
+ function openUser(user:ManagedUser){setEditingRole(null);setEditingUser(user);setEditRoles(user.roles);setEditPassword('')}
  function closeUser(){setEditingUser(null);setEditRoles([]);setEditPassword('')}
  async function saveUser(event:FormEvent){
   event.preventDefault();if(!editingUser)return;setBusy('edit-user');setError('');setNotice('')
   try{const input:{disabled:boolean;roles:string[];password?:string}={disabled:editingUser.disabled,roles:editRoles};if(editPassword)input.password=editPassword;const user=await updateUser(editingUser.subject,input);setUsers(current=>current.map(item=>item.subject===user.subject?user:item));closeUser();setNotice(`用户 ${user.subject} 已更新。`)}
   catch(reason){setError(message(reason,'用户更新失败'))}finally{setBusy('')}
  }
- function openRole(role:ManagedRole){setEditingRole(role);setEditPermissions(role.permissions)}
+ function openRole(role:ManagedRole){closeUser();setEditingRole(role);setEditPermissions(role.permissions)}
  async function saveRole(event:FormEvent){
   event.preventDefault();if(!editingRole)return;setBusy('edit-role');setError('');setNotice('')
   try{const role=await updateRole(editingRole.name,{permissions:editPermissions});setRoles(current=>current.map(item=>item.name===role.name?role:item));setEditingRole(null);setNotice(`角色 ${role.name} 已更新。`)}

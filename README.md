@@ -19,7 +19,7 @@ AI Council 是一个“多模型协同 + 人工批准执行”的本地优先开
 - Runner 安全基础：一次性配对码、路径越界/敏感文件/大小限制、无 shell 的 argv 执行器、gRPC protobuf 契约。
 - Next.js 控制台骨架：Provider、Workspace、Task 创建入口与类型化 API/SSE 客户端。
 - REST 持久化生命周期：任务启动会调用可配置的 Council Workflow，生成计划/审批哈希并持久化；批准后通过真实 Runner gRPC 下发完整 patch、command 和 acceptance。
-- Runner 生产能力：SQLite 幂等记录支持跨进程恢复和 running 抢占；gRPC Bearer Token interceptor；Workspace Git 状态探测；可选 TLS 证书热加载。
+- Runner 生产能力：SQLite 幂等终态持久化、数据库进程排他锁与中断恢复；gRPC Bearer Token interceptor；Workspace Git 状态探测；可选 TLS 证书热加载。
 - 生产观测与权限：业务 Prometheus 指标、Grafana dashboard、SQLite 用户/角色/RBAC 中间件、Provider 重试和模型价格表成本估算。
 
 ## 本地运行
@@ -36,6 +36,10 @@ pnpm --dir web dev
 
 配置真实 Council Workflow 时设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`（可选）及对应 `*_MODEL`；服务启动后任务 `start` 会执行 Analyze → Propose → Review → Judge → Red-team。Runner gRPC 可通过 `-tls-cert`/`-tls-key` 开启证书热加载。
 
+Council 的服务端限额由 `COUNCIL_QUORUM`、`COUNCIL_MAX_INPUT_TOKENS`、`COUNCIL_MAX_OUTPUT_TOKENS`、`COUNCIL_MAX_COST_MICROS` 配置，均为非负整数，非法值拒绝启动。预算的零值表示不限额，费用单位为百万分之一美元；每次讨论独立累计所有模型调用的已知用量，包括无效输出、错误响应和 Judge 修复。恰好达限阻止后续调用，超额不返回计划；已在途调用可完成，因此这不是严格费用预留。未知模型可能没有价格估算，建议同时设置 Token 上限。
+
+Quorum 的零值要求全部提案成功，正值要求至少指定数量的成功提案；降级时保留原匿名别名并排除失败提案席位的 reviewer。仍须产生独立互审结果：仅配置一个 Provider 且无独立 reviewer 时，流程会拒绝生成计划。服务器环境配置与账户 Provider factory 共用上述限额；网页中的装饰性配置尚未接入，`MaxRounds` 不会触发多轮执行。
+
 API Key 只应通过服务端配置或内存 Secret Vault 提供；不会写入 SQLite、制品 JSON、日志或浏览器 URL/localStorage。Runner 默认只读，执行请求必须携带与 run/workspace/plan 完全匹配的 approval hash。
 
 ## Execution safety boundaries
@@ -43,6 +47,9 @@ API Key 只应通过服务端配置或内存 Secret Vault 提供；不会写入 
 - 发送给已配置模型 Provider 的仅是 Runner 过滤后的、有边界的工作区快照；敏感、二进制、符号链接和超限文件均会排除。
 - 执行前必须由人工基于计划 hash 明确批准；批准只可消费一次，重复执行会被拒绝。
 - 执行失败后不会自动重新规划或重试，须由用户审查并发起新的流程。
+- Runner 仅接受普通本地数据库文件路径。符号链接按目标路径加锁，悬空链接和有多个硬链接的数据库会导致启动失败。同一数据库只允许一个进程持有固定的 `.owner.lock` 旁路锁。运行期间请保持数据库路径及锁文件不变。
+- Runner 启动持锁后，将遗留的 `running` 记录原子转换为 `FAILED/runner_interrupted`，保留已完成的结果。即使工作区已移动，使用相同请求 ID 重试仍可取回已保存的终态。
+- 中断前可能已产生部分文件或命令副作用；恢复不会重放补丁、命令或自动回滚。Council 中的 `EXECUTING` 任务查询到恢复结果后收敛为 `FAILED`，须审查工作区后另开流程。
 
 ## Web 登录与权限管理
 

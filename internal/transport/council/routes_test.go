@@ -48,6 +48,60 @@ func (c *routeCouncil) ReviewExecution(context.Context, string, schema.Verificat
 
 var _ appTask.CouncilPort = (*routeCouncil)(nil)
 
+type cancellingProgressCouncil struct {
+	routeCouncil
+	cancelTask  func()
+	providerErr error
+}
+
+func (c *cancellingProgressCouncil) DeliberateWithWorkspaceProgress(ctx context.Context, requirement string, _ []schema.WorkspaceFile, progress func(string) error) (schema.ExecutionPlan, error) {
+	c.cancelTask()
+	if c.providerErr != nil {
+		return schema.ExecutionPlan{}, c.providerErr
+	}
+	for _, stage := range []string{"PROPOSING", "REVIEWING", "JUDGING", "REDTEAM"} {
+		if err := progress(stage); err != nil {
+			return schema.ExecutionPlan{}, err
+		}
+	}
+	return c.Deliberate(ctx, requirement)
+}
+
+func TestPersistentAPIProgressPreservesCancellation(t *testing.T) {
+	for _, providerErr := range []error{nil, errors.New("provider failed after cancellation")} {
+		name := "next stage"
+		if providerErr != nil {
+			name = "provider failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			db, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+			require.NoError(t, err)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = pool.Close() })
+			model := &cancellingProgressCouncil{providerErr: providerErr}
+			a := NewPersistentAPI(db).WithCouncil(model).WithRunnerClient(&routeRunner{})
+			registerWorkspace(a, "ws")
+			a.tasks["task-1"] = &task{ID: "task-1", State: "DRAFT", WorkspaceID: "ws", Requirement: "test", PlanVersion: 1}
+			require.NoError(t, db.Create(&storage.TaskRecord{ID: "task-1", State: "DRAFT", WorkspaceID: "ws", PlanVersion: 1}).Error)
+			request := func(action string) *http.Request {
+				return pathvar.WithVars(httptest.NewRequest(http.MethodPost, "/api/v1/tasks/task-1/"+action, nil), map[string]string{"id": "task-1"})
+			}
+			model.cancelTask = func() {
+				rec := httptest.NewRecorder()
+				a.cancelTask(rec, request("cancel"))
+				require.Equal(t, http.StatusOK, rec.Code)
+			}
+			rec := httptest.NewRecorder()
+			a.startTask(rec, request("start"))
+			require.NotEqual(t, http.StatusOK, rec.Code)
+			require.Equal(t, "CANCELLED", a.tasks["task-1"].State)
+			require.Empty(t, a.tasks["task-1"].ApprovalHash)
+			require.Equal(t, "CANCELLED", NewPersistentAPI(db).tasks["task-1"].State)
+		})
+	}
+}
+
 type routeRunner struct {
 	registerReq *runnerv1.RegisterWorkspaceRequest
 	registerErr error

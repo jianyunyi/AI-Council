@@ -1,7 +1,8 @@
 export type Command = { executable:string; args:string[]; work_dir?:string; timeout_seconds?:number; purpose?:string }
 export type Patch = { path:string; unified_diff:string; before_hash?:string }
-export type ExecutionPlan = { version:number; patches:Patch[]; commands:Command[]; acceptance:string[]; recovery:string[] }
-export type Task = { id:string; state:string; workspace_id?:string; requirement:string; acceptance?:string[]; plan_version?:number; approval_hash?:string; approved?:boolean; plan?:ExecutionPlan }
+export type ExecutionPlan = { version:number; patches:Patch[]|null; commands:Command[]|null; verification_commands?:Command[]|null; acceptance:string[]|null; recovery:string[]|null }
+export type Verification = { status?:string; error_code?:string; steps?:{name?:string; status?:string; duration_ms?:number; exit_code?:number}[]; actual_diff?:string }
+export type Task = { id:string; state:string; workspace_id?:string; requirement:string; acceptance?:string[]; plan_version?:number; approval_hash?:string; approved?:boolean; plan?:ExecutionPlan; verification?:Verification }
 export type Workspace = { id:string; root:string; is_git:boolean; dirty:boolean; access?:'viewer'|'editor'; is_owner:boolean }
 export type WorkspaceShare = {user_id:string;subject:string;access:'viewer'|'editor';granted_by:string;created_at:string;updated_at:string}
 export type APIError = { code:string; message:string; fields?:Record<string,string> }

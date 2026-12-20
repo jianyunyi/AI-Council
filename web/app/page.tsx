@@ -1,9 +1,68 @@
 'use client'
+
 import Link from 'next/link'
-import {useEffect,useState} from 'react'
+import {useEffect, useState} from 'react'
+import {ArrowRight, Download, FolderOpen, RefreshCw, ShieldCheck} from 'lucide-react'
 import {CouncilTower} from '@/components/council-tower'
-import {DesktopStatus,desktopBridge} from '@/lib/desktop-bridge'
+import {DesktopStatus, desktopBridge} from '@/lib/desktop-bridge'
 
-const deliberationStages=['独立提案','匿名互审','裁判决策','人工批准','受控执行']
+function LocalService({bridge}: {bridge: NonNullable<ReturnType<typeof desktopBridge>>}) {
+  const [status, setStatus] = useState<DesktopStatus>()
+  const [message, setMessage] = useState('')
+  const [destination, setDestination] = useState('')
+  const [busy, setBusy] = useState(false)
 
-export default function Home(){const bridge=desktopBridge();const [status,setStatus]=useState<DesktopStatus>();const [message,setMessage]=useState('');const [destination,setDestination]=useState('');const [busy,setBusy]=useState(false);const refresh=async()=>{if(!bridge)return;setStatus(await bridge.status())};useEffect(()=>{void refresh()},[]);async function toggle(){if(!bridge)return;setBusy(true);try{if(status?.state==='stopped')setStatus(await bridge.start());else{await bridge.stop();await refresh()}}catch(error){setMessage(error instanceof Error?error.message:'服务操作失败')}finally{setBusy(false)}}async function exportDiagnostics(){if(!bridge||!destination.trim())return;setBusy(true);try{const archive=await bridge.exportDiagnostics(destination);setMessage(`诊断包已导出：${archive}`)}catch(error){setMessage(error instanceof Error?error.message:'导出失败')}finally{setBusy(false)}}return <><section className="tower-hero" aria-labelledby="home-title"><div className="tower-hero__command"><h1 id="home-title">让多模型达成可执行共识</h1><p>让多个模型独立提案、匿名互审、裁判决策，并在人工批准后执行。</p><div className="hero-grid__actions"><Link href="/tasks/new">创建协商任务</Link><Link href="/workspaces">选择工作区</Link></div></div><CouncilTower /><ol className="tower-hero__rail" aria-label="协商阶段">{deliberationStages.map(stage=><li key={stage}>{stage}</li>)}</ol></section>{bridge&&<section className="service-panel card" aria-labelledby="service-title"><h2 id="service-title">本地服务控制</h2><p>状态：{status?.state??'正在读取'}{status?.workspace&&` · 工作区：${status.workspace}`}</p>{status?.last_error&&<p role="alert">{status.last_error}</p>}<button onClick={toggle} disabled={busy}>{status?.state==='stopped'?'启动服务':'安全停止服务'}</button><button className="secondary" onClick={()=>void refresh()} disabled={busy}>刷新状态</button><label>诊断导出目录<input value={destination} onChange={event=>setDestination(event.target.value)} placeholder="例如 C:\\Users\\you\\Downloads" /></label><button className="secondary" onClick={exportDiagnostics} disabled={busy||!destination.trim()}>导出脱敏诊断包</button>{message&&<p role="status">{message}</p>}</section>}</>}
+  async function run(action: 'refresh' | 'toggle' | 'export') {
+    setBusy(true)
+    setMessage('')
+    try {
+      if (action === 'export') {
+        const archive = await bridge.exportDiagnostics(destination)
+        setMessage('诊断包已导出至 ' + archive)
+      } else if (action === 'toggle' && status?.state === 'stopped') {
+        setStatus(await bridge.start())
+      } else {
+        if (action === 'toggle') await bridge.stop()
+        setStatus(await bridge.status())
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '服务操作失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+  useEffect(() => { void run('refresh') }, [])
+
+  return <section className="service-panel card" aria-labelledby="service-title">
+    <div><h2 id="service-title">本地服务控制</h2><p>{status?.state ?? '正在读取'} {status?.workspace}</p></div>
+    {status?.last_error && <p role="alert">{status.last_error}</p>}
+    <div className="button-row">
+      <button onClick={() => run('toggle')} disabled={busy || !status}>{status?.state === 'stopped' ? '启动服务' : '安全停止服务'}</button>
+      <button className="secondary" onClick={() => run('refresh')} disabled={busy}><RefreshCw/>刷新状态</button>
+    </div>
+    <label>诊断导出目录<input value={destination} onChange={event => setDestination(event.target.value)} placeholder="例如 C:\Users\you\Downloads"/></label>
+    <button className="secondary" onClick={() => run('export')} disabled={busy || !destination.trim()}><Download/>导出脱敏诊断包</button>
+    {message && <p role="status">{message}</p>}
+  </section>
+}
+
+export default function Home() {
+  const [bridge, setBridge] = useState<ReturnType<typeof desktopBridge>>()
+  useEffect(() => setBridge(desktopBridge()), [])
+  return <>
+    <section className="tower-hero" aria-labelledby="home-title">
+      <div className="tower-hero__command">
+        <span className="eyebrow" lang="en">Multi-model council</span>
+        <h1 id="home-title" aria-label="让多模型达成可执行共识">让多模型达成<br/><em>可执行共识</em></h1>
+        <p>多个模型独立提案、匿名互审，由裁判整合为执行计划。你来决定是否执行。</p>
+        <div className="hero-grid__actions">
+          <Link href="/tasks/new">创建协商任务 <ArrowRight aria-hidden="true"/></Link>
+          <Link href="/workspaces"><FolderOpen aria-hidden="true"/>选择工作区</Link>
+        </div>
+        <div className="approval-note"><ShieldCheck aria-hidden="true"/>所有变更均需人工批准</div>
+      </div>
+      <CouncilTower/>
+    </section>
+    {bridge && <LocalService bridge={bridge}/>}
+  </>
+}

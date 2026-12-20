@@ -398,6 +398,9 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 				}
 				a.mu.Lock()
 				defer a.mu.Unlock()
+				if t.State == "CANCELLED" {
+					return context.Canceled
+				}
 				return a.transitionTask(t, state)
 			})
 		} else if workspaceCouncil, ok := council.(appTask.WorkspaceCouncilPort); ok {
@@ -408,7 +411,7 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			a.metrics.CouncilFailures.Add(1)
 			a.mu.Lock()
-			if t.State != "FAILED" {
+			if t.State != "FAILED" && t.State != "CANCELLED" {
 				_ = a.transitionTask(t, "FAILED")
 			}
 			a.mu.Unlock()
@@ -418,7 +421,7 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if t.State != "DRAFT" && t.State != "ANALYZING" {
+	if t.State != "DRAFT" && t.State != "ANALYZING" && t.State != "REDTEAM" {
 		writeErr(w, 409, "invalid_state", "task already started")
 		return
 	}

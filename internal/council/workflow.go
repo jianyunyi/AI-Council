@@ -18,7 +18,7 @@ type Workflow struct {
 	RedTeam   Seat
 }
 
-type Progress func(string) error
+type Progress = func(string) error
 
 type WorkflowStage string
 
@@ -74,6 +74,7 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 	if err := w.Analyze(ctx, requirement); err != nil {
 		return schema.ExecutionPlan{}, err
 	}
+	ctx = newBudgetContext(ctx, w.Engine.limits)
 	if progress != nil {
 		if err := progress(string(StageAnalyzing)); err != nil {
 			return schema.ExecutionPlan{}, err
@@ -88,7 +89,20 @@ func (w *Workflow) deliberateProgress(ctx context.Context, brief schema.TaskBrie
 			return schema.ExecutionPlan{}, err
 		}
 	}
-	reviews, err := w.Engine.Review(ctx, proposals, w.Reviewers)
+	failed := make(map[string]bool, len(w.Proposers))
+	for _, seat := range w.Proposers {
+		failed[seat.ID] = true
+	}
+	for _, proposal := range proposals {
+		delete(failed, proposal.Seat.ID)
+	}
+	reviewers := make([]Seat, 0, len(w.Reviewers))
+	for _, reviewer := range w.Reviewers {
+		if !failed[reviewer.ID] {
+			reviewers = append(reviewers, reviewer)
+		}
+	}
+	reviews, err := w.Engine.Review(ctx, proposals, reviewers)
 	if err != nil {
 		return schema.ExecutionPlan{}, err
 	}

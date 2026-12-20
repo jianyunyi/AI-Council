@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,17 @@ func NewWorkspaceRegistry(root string, db *gorm.DB) (*WorkspaceRegistry, error) 
 	}
 	if !info.IsDir() {
 		return nil, errors.New("workspace root must be a directory")
+	}
+	var registered []sqlite.RunnerWorkspaceRecord
+	if err := db.Find(&registered).Error; err != nil {
+		return nil, err
+	}
+	for i, workspace := range registered {
+		for _, other := range registered[:i] {
+			if insideRoot(workspace.CanonicalRoot, other.CanonicalRoot) || insideRoot(other.CanonicalRoot, workspace.CanonicalRoot) {
+				return nil, fmt.Errorf("%w: overlapping workspace IDs %q and %q", ErrWorkspacePathAlreadyRegistered, workspace.WorkspaceID, other.WorkspaceID)
+			}
+		}
 	}
 	return &WorkspaceRegistry{root: filepath.Clean(realRoot), db: db}, nil
 }
@@ -85,17 +97,21 @@ func (r *WorkspaceRegistry) Register(id, relativePath string) (string, error) {
 		}
 		return existing.CanonicalRoot, nil
 	}
-	var pathOwner sqlite.RunnerWorkspaceRecord
-	err = r.db.Where("canonical_root = ?", resolved).First(&pathOwner).Error
-	if err == nil {
-		return "", ErrWorkspacePathAlreadyRegistered
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", err
-	}
-	row := sqlite.RunnerWorkspaceRecord{WorkspaceID: id, CanonicalRoot: resolved, CreatedAt: time.Now().UTC()}
-	if err := r.db.Create(&row).Error; err != nil {
-		// Unique constraints are the concurrency guard for ID and canonical root.
+	err = r.db.Transaction(func(tx *gorm.DB) error {
+		var registered []sqlite.RunnerWorkspaceRecord
+		if err := tx.Find(&registered).Error; err != nil {
+			return err
+		}
+		// Keep the overlap check and insert in one SQLite snapshot. A concurrent
+		// writer invalidates that snapshot, so a conflicting insert fails closed.
+		for _, workspace := range registered {
+			if insideRoot(workspace.CanonicalRoot, resolved) || insideRoot(resolved, workspace.CanonicalRoot) {
+				return ErrWorkspacePathAlreadyRegistered
+			}
+		}
+		return tx.Create(&sqlite.RunnerWorkspaceRecord{WorkspaceID: id, CanonicalRoot: resolved, CreatedAt: time.Now().UTC()}).Error
+	})
+	if err != nil {
 		var byID sqlite.RunnerWorkspaceRecord
 		if e := r.db.Where("workspace_id = ?", id).First(&byID).Error; e == nil {
 			if byID.CanonicalRoot != resolved {
@@ -103,7 +119,7 @@ func (r *WorkspaceRegistry) Register(id, relativePath string) (string, error) {
 			}
 			return byID.CanonicalRoot, nil
 		}
-		return "", ErrWorkspacePathAlreadyRegistered
+		return "", err
 	}
 	return resolved, nil
 }

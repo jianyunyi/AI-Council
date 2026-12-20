@@ -21,8 +21,8 @@ func (m Metered) Generate(ctx context.Context, req Request) (Response, error) {
 		ctx = WithRetryCallback(ctx, func() { m.Metrics.RecordProviderRetry(m.Inner.Name()) })
 	}
 	resp, err := m.Inner.Generate(ctx, req)
-	if err == nil {
-		resp.Usage.EstimatedCostMicros = EstimateCost(req.Model, resp.Usage)
+	if estimate := EstimateCost(req.Model, resp.Usage); resp.Usage.EstimatedCostMicros >= 0 && estimate > resp.Usage.EstimatedCostMicros {
+		resp.Usage.EstimatedCostMicros = estimate
 	}
 	if m.Metrics != nil {
 		m.Metrics.RecordProviderCall(m.Inner.Name(), err == nil, 0, resp.Usage.EstimatedCostMicros)
