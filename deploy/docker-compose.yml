@@ -143,7 +143,13 @@ services:
       - app
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    # Config is baked into the image (deploy/Dockerfile.prometheus); do not
+    # bind-mount prometheus.yml from the host — Prometheus runs as nobody
+    # and dies with permission denied when host file/dir modes are tight.
+    image: aicouncil-prometheus:${AICOUNCIL_RELEASE_TAG:-local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prometheus
     restart: unless-stopped
     logging: *json_log
     command:
@@ -152,7 +158,6 @@ services:
       - --storage.tsdb.retention.time=30d
       - --storage.tsdb.retention.size=2GB
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     networks:
       - app
