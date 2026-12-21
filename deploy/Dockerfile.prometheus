@@ -1,0 +1,8 @@
+# Bake the scrape config into the image instead of bind-mounting it from the
+# host. Prometheus runs as nobody, so a bind-mounted prometheus.yml breaks
+# (permission denied, restart loop) whenever the checkout/copy on the host
+# has restrictive permissions (e.g. 660 file / 770 dirs from a tar copy),
+# which Windows Docker Desktop masks. --chmod pins readability in the image
+# regardless of host permissions.
+FROM prom/prometheus:v3.16.0
+COPY --chmod=644 deploy/monitoring/prometheus.yml /etc/prometheus/prometheus.yml
