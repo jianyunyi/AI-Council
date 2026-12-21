@@ -148,7 +148,13 @@ func TestGroupApprovePushdownEndToEnd(t *testing.T) {
 		AssigneeMemberID: aiMember, AssigneeAIModelID: "aim_1", AssigneeHandle: "claude-x",
 		Title: "plan the migration", BodyMD: "@claude-x plan the migration",
 		State: group.ReqAwaitingApproval, CurrentProposalID: "prop_1", Version: 1,
-		CreatedAt: now, UpdatedAt: now, StateChangedAt: now, ProposedAt: &now,
+		WorkflowGeneration: 1,
+		CreatedAt:          now, UpdatedAt: now, StateChangedAt: now, ProposedAt: &now,
+	}).Error)
+	require.NoError(t, db.Create(&storage.GroupJobRecord{
+		ID: "job_propose_1", GroupID: g.ID, RequirementID: "req_1", Kind: "propose",
+		State: "done", SerialKey: g.ID + ":" + aiMember, Attempts: 1, MaxAttempts: 3,
+		WorkflowGeneration: 1, AvailableAt: now, CreatedAt: now, UpdatedAt: now, FinishedAt: &now,
 	}).Error)
 	require.NoError(t, db.Create(&storage.RequirementProposalRecord{
 		ID: "prop_1", RequirementID: "req_1", GroupID: g.ID, Attempt: 1,

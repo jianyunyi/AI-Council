@@ -15,11 +15,13 @@ import (
 // recorded digest — the copy-up path must catch the mismatch and
 // delete the copy.
 type fakeArtifacts struct {
-	mu      sync.Mutex
-	byTask  map[string][]ArtifactMeta
-	blobs   map[string][]byte // source bytes by meta ref
-	saved   map[string][]byte // copy-up bytes by copy ref
-	corrupt map[string]bool
+	mu           sync.Mutex
+	byTask       map[string][]ArtifactMeta
+	blobs        map[string][]byte // source bytes by meta ref
+	saved        map[string][]byte // copy-up bytes by copy ref
+	corrupt      map[string]bool
+	openFailures int
+	saveFailures int
 }
 
 func newFakeArtifacts() *fakeArtifacts {
@@ -52,6 +54,10 @@ func (f *fakeArtifacts) ListTaskArtifacts(_ context.Context, taskID string) ([]A
 func (f *fakeArtifacts) Open(_ context.Context, ref string) (io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.openFailures > 0 {
+		f.openFailures--
+		return nil, errBoom
+	}
 	b, ok := f.blobs[ref]
 	if !ok {
 		b, ok = f.saved[ref]
@@ -63,6 +69,13 @@ func (f *fakeArtifacts) Open(_ context.Context, ref string) (io.ReadCloser, erro
 }
 
 func (f *fakeArtifacts) Save(_ context.Context, workspaceID, name, mediaType string, r io.Reader) (string, string, int64, error) {
+	f.mu.Lock()
+	if f.saveFailures > 0 {
+		f.saveFailures--
+		f.mu.Unlock()
+		return "", "", 0, errBoom
+	}
+	f.mu.Unlock()
 	b, err := io.ReadAll(r)
 	if err != nil {
 		return "", "", 0, err

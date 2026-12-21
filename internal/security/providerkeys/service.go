@@ -144,7 +144,7 @@ func (s *Service) decrypt(record sqlite.ProviderProfileRecord) (string, error) {
 
 func supportedProvider(provider string) bool {
 	switch provider {
-	case "openai", "deepseek", "anthropic":
+	case "openai", "deepseek", "anthropic", "magpie":
 		return true
 	default:
 		return false

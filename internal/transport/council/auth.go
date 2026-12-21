@@ -210,6 +210,9 @@ func rbacRoutePermission(method, path string) (string, bool) {
 		return "provider:read", true
 	case method == http.MethodPost && path == "/api/v1/providers/keys":
 		return "provider:write", true
+	case (method == http.MethodGet || method == http.MethodPost) && path == "/api/v1/ai-models":
+		// The model handlers enforce provider:read / ai_model:manage and owner scope.
+		return "", true
 	case path == "/api/v1/council/roles" && (method == http.MethodGet || method == http.MethodPut || method == http.MethodDelete):
 		// Fine-grained checks (council:read / council:configure / workspace
 		// access) happen in the handlers; any authenticated user may reach them.
@@ -233,6 +236,18 @@ func rbacRoutePermission(method, path string) (string, bool) {
 		id := strings.TrimPrefix(path, "/api/v1/providers/keys/")
 		if id != "" && !strings.Contains(id, "/") {
 			return "provider:write", true
+		}
+	}
+	if strings.HasPrefix(path, "/api/v1/ai-models/") {
+		parts := strings.Split(strings.TrimPrefix(path, "/api/v1/ai-models/"), "/")
+		switch {
+		case len(parts) == 1 && parts[0] != "" &&
+			(method == http.MethodGet || method == http.MethodPatch || method == http.MethodDelete):
+			return "", true
+		case len(parts) == 2 && parts[0] != "" && parts[1] == "workspace" && method == http.MethodGet:
+			return "", true
+		case len(parts) == 3 && parts[0] != "" && parts[1] == "workspace" && parts[2] == "retry" && method == http.MethodPost:
+			return "", true
 		}
 	}
 	if method == http.MethodGet && strings.HasPrefix(path, "/api/v1/providers/") {

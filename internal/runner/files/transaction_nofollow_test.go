@@ -25,6 +25,9 @@ func TestApplyRefusesSymlinkedTarget(t *testing.T) {
 	require.NoError(t, err)
 	_, err = NewTransaction(guard).Apply(context.Background(), []schema.Patch{{Path: "candidate.txt", UnifiedDiff: "@@ -1 +1 @@\n-secret\n+x\n"}})
 	require.Error(t, err)
+	content, err := os.ReadFile(outside)
+	require.NoError(t, err)
+	require.Equal(t, "secret\n", string(content))
 }
 
 func TestResolveWriteRefusesGitInternal(t *testing.T) {

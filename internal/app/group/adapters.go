@@ -13,11 +13,17 @@ import (
 )
 
 // AIModelServiceDirectory adapts the landed P4 aimodel.Service.
-// WIRING W7 (verified): Get(ctx,id) (*aimodel.View, error), List(ctx,
-// sqlite.AIModelFilter) ([]aimodel.View, error), not-found as
-// *aimodel.Error{Code:"not_found"}, View.Workspace is *aimodel.WorkspaceView
-// with a Status field.
+// Every directory operation is restricted to the owning group's model owner.
 type AIModelServiceDirectory struct{ Svc *aimodel.Service }
+
+// AIModelOwnerID maps the synthetic legacy group owner to the ownerless
+// registry records created in static-token mode. It never grants global access.
+func AIModelOwnerID(groupOwnerID string) string {
+	if groupOwnerID == "legacy" {
+		return ""
+	}
+	return groupOwnerID
+}
 
 func toInfo(v aimodel.View) AIModelInfo {
 	info := AIModelInfo{ID: v.ID, Handle: v.Handle, DisplayName: v.DisplayName, Model: v.Model,
@@ -28,8 +34,8 @@ func toInfo(v aimodel.View) AIModelInfo {
 	return info
 }
 
-func (d AIModelServiceDirectory) GetAIModel(ctx context.Context, id string) (AIModelInfo, error) {
-	v, err := d.Svc.Get(ctx, id)
+func (d AIModelServiceDirectory) GetAIModel(ctx context.Context, id, ownerID string) (AIModelInfo, error) {
+	v, err := d.Svc.Get(ctx, id, aimodel.OwnerScope(AIModelOwnerID(ownerID)))
 	if err != nil {
 		var ae *aimodel.Error
 		if errors.As(err, &ae) && ae.Code == "not_found" {
@@ -40,8 +46,8 @@ func (d AIModelServiceDirectory) GetAIModel(ctx context.Context, id string) (AIM
 	return toInfo(*v), nil
 }
 
-func (d AIModelServiceDirectory) FindAIModelByHandle(ctx context.Context, handle string) (AIModelInfo, error) {
-	all, err := d.Svc.List(ctx, sqlite.AIModelFilter{})
+func (d AIModelServiceDirectory) FindAIModelByHandle(ctx context.Context, handle, ownerID string) (AIModelInfo, error) {
+	all, err := d.Svc.List(ctx, sqlite.AIModelFilter{}, aimodel.OwnerScope(AIModelOwnerID(ownerID)))
 	if err != nil {
 		return AIModelInfo{}, err
 	}
@@ -53,8 +59,8 @@ func (d AIModelServiceDirectory) FindAIModelByHandle(ctx context.Context, handle
 	return AIModelInfo{}, ErrDirectoryNotFound
 }
 
-func (d AIModelServiceDirectory) SearchAIModels(ctx context.Context, prefix string, limit int) ([]AIModelInfo, error) {
-	all, err := d.Svc.List(ctx, sqlite.AIModelFilter{Status: "active"})
+func (d AIModelServiceDirectory) SearchAIModels(ctx context.Context, prefix string, limit int, ownerID string) ([]AIModelInfo, error) {
+	all, err := d.Svc.List(ctx, sqlite.AIModelFilter{Status: "active"}, aimodel.OwnerScope(AIModelOwnerID(ownerID)))
 	if err != nil {
 		return nil, err
 	}

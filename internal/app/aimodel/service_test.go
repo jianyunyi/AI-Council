@@ -15,7 +15,7 @@ import (
 
 type fakeProfiles map[string]ProfileInfo
 
-func (f fakeProfiles) GetProfile(_ context.Context, id string) (ProfileInfo, error) {
+func (f fakeProfiles) GetProfile(_ context.Context, id string, _ AccessScope) (ProfileInfo, error) {
 	p, ok := f[id]
 	if !ok {
 		return ProfileInfo{}, ErrProfileNotFound
@@ -25,7 +25,9 @@ func (f fakeProfiles) GetProfile(_ context.Context, id string) (ProfileInfo, err
 
 type fakeModels map[string][]string
 
-func (f fakeModels) ListModels(_ context.Context, id string) ([]string, error) { return f[id], nil }
+func (f fakeModels) ListModels(_ context.Context, id string, _ AccessScope) ([]string, error) {
+	return f[id], nil
+}
 
 type fakeWS struct {
 	mu       sync.Mutex
@@ -166,7 +168,7 @@ func TestProvisionIdempotentConcurrent(t *testing.T) {
 	if r.calls.Load() != 1 {
 		t.Fatalf("want exactly 1 registration, got %d", r.calls.Load())
 	}
-	got, _ := svc.Get(ctx, v.ID)
+	got, _ := svc.Get(ctx, v.ID, OwnerScope("u"))
 	if got.Workspace.Status != WSReady || got.Workspace.Attempts != 2 {
 		t.Fatalf("unexpected workspace: %+v", got.Workspace)
 	}
@@ -180,18 +182,18 @@ func TestRetryOnlyFromError(t *testing.T) {
 	svc, r, _, _ := newTestService(t)
 	ctx := context.Background()
 	v, _ := svc.Create(ctx, "u", CreateInput{ProviderProfileID: "pp_1", Model: "claude-sonnet-x", Handle: "r1"})
-	if _, err := svc.RetryWorkspace(ctx, v.ID); err == nil {
+	if _, err := svc.RetryWorkspace(ctx, v.ID, OwnerScope("u")); err == nil {
 		t.Fatal("retry on ready must fail")
 	}
-	_, _ = svc.Disable(ctx, v.ID)
+	_, _ = svc.Disable(ctx, v.ID, OwnerScope("u"))
 	r.fail.Store(true)
 	st := StatusActive
-	got, _ := svc.Update(ctx, v.ID, UpdateInput{Status: &st})
+	got, _ := svc.Update(ctx, v.ID, UpdateInput{Status: &st}, OwnerScope("u"))
 	if got.Workspace.Status != WSError {
 		t.Fatalf("want error, got %s", got.Workspace.Status)
 	}
 	r.fail.Store(false)
-	got, err := svc.RetryWorkspace(ctx, v.ID)
+	got, err := svc.RetryWorkspace(ctx, v.ID, OwnerScope("u"))
 	if err != nil || got.Workspace.Status != WSReady {
 		t.Fatalf("retry failed: %v %+v", err, got)
 	}
@@ -202,7 +204,7 @@ func TestDisableArchivesAndIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	v, _ := svc.Create(ctx, "u", CreateInput{ProviderProfileID: "pp_1", Model: "claude-sonnet-x", Handle: "d1"})
 	for i := 0; i < 2; i++ {
-		got, err := svc.Disable(ctx, v.ID)
+		got, err := svc.Disable(ctx, v.ID, OwnerScope("u"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -215,7 +217,7 @@ func TestDisableArchivesAndIsIdempotent(t *testing.T) {
 	}
 	// Reactivation unarchives and re-provisions.
 	st := StatusActive
-	got, err := svc.Update(ctx, v.ID, UpdateInput{Status: &st})
+	got, err := svc.Update(ctx, v.ID, UpdateInput{Status: &st}, OwnerScope("u"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,5 +237,139 @@ func TestResponsesHaveNoKeyFields(t *testing.T) {
 		if strings.Contains(string(b), bad) {
 			t.Fatalf("response leaks %q: %s", bad, b)
 		}
+	}
+}
+
+// ownedProfiles exercises the same explicit ownership contract as the real
+// profile adapters, including exact matching for ownerless legacy records.
+type ownedProfiles struct {
+	owners map[string]string
+	infos  map[string]ProfileInfo
+}
+
+func (p ownedProfiles) GetProfile(_ context.Context, id string, scope AccessScope) (ProfileInfo, error) {
+	owner, ok := p.owners[id]
+	if !ok || (!scope.IsGlobalAdmin() && owner != scope.OwnerID()) {
+		return ProfileInfo{}, ErrProfileNotFound
+	}
+	return p.infos[id], nil
+}
+
+func TestServiceOwnershipBoundaries(t *testing.T) {
+	svc, runner, ws, repo := newTestService(t)
+	ctx := context.Background()
+	svc.profiles = ownedProfiles{
+		owners: map[string]string{"pp_alice": "alice", "pp_bob": "bob", "pp_legacy": ""},
+		infos: map[string]ProfileInfo{
+			"pp_alice":  {ID: "pp_alice", Name: "Alice provider", Enabled: true, HasKey: true},
+			"pp_bob":    {ID: "pp_bob", Name: "Bob private provider", Enabled: true, HasKey: true},
+			"pp_legacy": {ID: "pp_legacy", Name: "Legacy provider", Enabled: true, HasKey: true},
+		},
+	}
+	svc.models = nil
+	input := func(profile, handle string) CreateInput {
+		return CreateInput{ProviderProfileID: profile, Model: "test-model", Handle: handle}
+	}
+	assertCode := func(err error, code string) {
+		t.Helper()
+		var se *Error
+		if !errors.As(err, &se) || se.Code != code {
+			t.Fatalf("want %s, got %v", code, err)
+		}
+	}
+
+	_, err := svc.Create(ctx, "alice", input("pp_bob", "stolen-model"))
+	assertCode(err, "profile_not_found")
+	if ws.n != 0 || runner.calls.Load() != 0 {
+		t.Fatal("foreign profile must not create or provision a workspace")
+	}
+	_, err = svc.Create(ctx, "", input("pp_bob", "empty-owner"))
+	assertCode(err, "profile_not_found")
+
+	runner.fail.Store(true)
+	bob, err := svc.Create(ctx, "bob", input("pp_bob", "bob-model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice, err := svc.Create(ctx, "alice", input("pp_alice", "alice-model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := svc.Create(ctx, "", input("pp_legacy", "legacy-model"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []AccessScope{OwnerScope("alice"), OwnerScope(""), {}} {
+		_, err = svc.Get(ctx, bob.ID, scope)
+		assertCode(err, "not_found")
+		_, err = svc.GetWorkspace(ctx, bob.ID, scope)
+		assertCode(err, "not_found")
+		name := "changed by foreign actor"
+		_, err = svc.Update(ctx, bob.ID, UpdateInput{DisplayName: &name}, scope)
+		assertCode(err, "not_found")
+		_, err = svc.Disable(ctx, bob.ID, scope)
+		assertCode(err, "not_found")
+		_, err = svc.RetryWorkspace(ctx, bob.ID, scope)
+		assertCode(err, "not_found")
+	}
+	for _, tc := range []struct {
+		scope AccessScope
+		want  string
+	}{{OwnerScope("alice"), alice.ID}, {OwnerScope("bob"), bob.ID}, {OwnerScope(""), legacy.ID}, {AccessScope{}, legacy.ID}} {
+		items, err := svc.List(ctx, store.AIModelFilter{}, tc.scope)
+		if err != nil || len(items) != 1 || items[0].ID != tc.want {
+			t.Fatalf("ownership list: want %s, got %+v, err=%v", tc.want, items, err)
+		}
+	}
+	items, err := svc.List(ctx, store.AIModelFilter{ProviderProfileID: "pp_bob"}, OwnerScope("alice"))
+	if err != nil || len(items) != 0 {
+		t.Fatalf("foreign provider filter must stay scoped: %+v %v", items, err)
+	}
+	unchanged, err := repo.Get(ctx, bob.ID)
+	if err != nil || unchanged.DisplayName != "bob-model" || unchanged.Status != StatusActive {
+		t.Fatalf("foreign write changed Bob's model: %+v %v", unchanged, err)
+	}
+	workspace, err := repo.GetWorkspace(ctx, bob.ID)
+	if err != nil || workspace.Status != WSError || workspace.Attempts != 1 || ws.archived[bob.Workspace.WorkspaceID] {
+		t.Fatalf("foreign write changed Bob's workspace: %+v %v", workspace, err)
+	}
+	if runner.calls.Load() != 3 {
+		t.Fatalf("foreign retry invoked runner: %d calls", runner.calls.Load())
+	}
+
+	// Explicit administrator access is independent from an empty owner.
+	items, err = svc.List(ctx, store.AIModelFilter{}, GlobalAdminScope())
+	if err != nil || len(items) != 3 {
+		t.Fatalf("explicit administrator list: %+v %v", items, err)
+	}
+	got, err := svc.Get(ctx, bob.ID, GlobalAdminScope())
+	if err != nil || got.ProviderName != "Bob private provider" {
+		t.Fatalf("explicit administrator get: %+v %v", got, err)
+	}
+	runner.fail.Store(false)
+	got, err = svc.RetryWorkspace(ctx, bob.ID, OwnerScope("bob"))
+	if err != nil || got.Workspace.Status != WSReady {
+		t.Fatalf("owner retry failed: %+v %v", got, err)
+	}
+	got, err = svc.Disable(ctx, bob.ID, GlobalAdminScope())
+	if err != nil || got.Status != StatusDisabled || got.Workspace.Status != WSArchived {
+		t.Fatalf("explicit administrator disable failed: %+v %v", got, err)
+	}
+}
+
+func TestCreateGlobalAdminRejectsForeignProfile(t *testing.T) {
+	svc, _, ws, _ := newTestService(t)
+	svc.profiles = ownedProfiles{
+		owners: map[string]string{"pp_bob": "bob"},
+		infos:  map[string]ProfileInfo{"pp_bob": {ID: "pp_bob", OwnerUserID: "bob", Name: "Bob provider", Enabled: true, HasKey: true}},
+	}
+	svc.models = nil
+	_, err := svc.CreateGlobalAdmin(context.Background(), "admin", CreateInput{ProviderProfileID: "pp_bob", Model: "model", Handle: "admin-enabled"})
+	var serviceErr *Error
+	if !errors.As(err, &serviceErr) || serviceErr.Code != "profile_owner_mismatch" {
+		t.Fatalf("cross-owner model creation error = %v, want profile_owner_mismatch", err)
+	}
+	if ws.n != 0 {
+		t.Fatal("cross-owner profile must be rejected before creating a model workspace")
 	}
 }

@@ -4,13 +4,13 @@ package context
 import (
 	"context"
 	"errors"
-	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/aicouncil/aicouncil/internal/runner/pathguard"
 )
 
 const (
@@ -56,97 +56,129 @@ func NewCollector(limits Limits) *Collector {
 	return &Collector{limits: limits}
 }
 
-// Collect returns sorted relative safe text files beneath root.
+// Collect opens a root once for standalone callers. Registered workspaces must
+// use CollectRoot with their existing pinned capability.
 func (c *Collector) Collect(ctx context.Context, root string) (Snapshot, error) {
-	root, err := filepath.Abs(root)
+	guard, err := pathguard.New(root, c.limits.MaxFileBytes)
 	if err != nil {
 		return Snapshot{}, err
 	}
+	defer guard.Close()
+	return c.CollectRoot(ctx, guard.Handle())
+}
+
+// CollectRoot reads sorted safe files using only directory-relative operations.
+// Every traversed directory and read file is opened before its entry identity
+// is verified, so a replacement cannot redirect later reads through a path.
+func (c *Collector) CollectRoot(ctx context.Context, root *os.Root) (Snapshot, error) {
+	pinned, err := pathguard.OpenDirectory(root, ".")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer pinned.Close()
 	var files []File
 	var total int64
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	var walk func(*os.Root, string) error
+	walk = func(parent *os.Root, prefix string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if path == root {
-			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := entry.Name()
-		if name == ".git" {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() && skippedDir(name) {
-			return filepath.SkipDir
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil {
-			return relErr
-		}
-		if !entry.Type().IsRegular() || refusedName(name) || refusedRelPath(rel) {
-			return nil
-		}
-		info, err := entry.Info()
+		dir, err := parent.Open(".")
 		if err != nil {
 			return err
 		}
-		if info.Size() > c.limits.MaxFileBytes || len(files) >= c.limits.MaxFiles || total+info.Size() > c.limits.MaxTotalBytes {
-			return nil
-		}
-		maxBytes := c.limits.MaxFileBytes
-		if remaining := c.limits.MaxTotalBytes - total; remaining < maxBytes {
-			maxBytes = remaining
-		}
-		content, err := readAtMost(path, maxBytes)
+		entries, err := dir.ReadDir(-1)
+		closeErr := dir.Close()
 		if err != nil {
-			if errors.Is(err, errUnsafePath) {
-				return nil
-			}
 			return err
 		}
-		if content == nil || strings.IndexByte(string(content), 0) >= 0 || !utf8.Valid(content) {
-			return nil
+		if closeErr != nil {
+			return closeErr
 		}
-		files = append(files, File{Path: filepath.ToSlash(rel), Content: string(content)})
-		total += int64(len(content))
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			name := entry.Name()
+			rel := filepath.Join(prefix, name)
+			if entry.Type()&os.ModeSymlink != 0 || strings.EqualFold(name, ".git") || refusedName(name) || refusedRelPath(rel) {
+				continue
+			}
+			if entry.IsDir() {
+				if skippedDir(name) {
+					continue
+				}
+				child, err := pathguard.OpenDirectory(parent, name)
+				if err != nil {
+					return err
+				}
+				err = walk(child, rel)
+				_ = child.Close()
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			if !entry.Type().IsRegular() || len(files) >= c.limits.MaxFiles || total >= c.limits.MaxTotalBytes {
+				continue
+			}
+			file, err := pathguard.OpenFile(parent, name)
+			if err != nil {
+				if errors.Is(err, pathguard.ErrOutsideWorkspace) || os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			info, err := file.Stat()
+			if err != nil {
+				_ = file.Close()
+				return err
+			}
+			if info.Size() > c.limits.MaxFileBytes || total+info.Size() > c.limits.MaxTotalBytes {
+				_ = file.Close()
+				continue
+			}
+			maxBytes := c.limits.MaxFileBytes
+			if remaining := c.limits.MaxTotalBytes - total; remaining < maxBytes {
+				maxBytes = remaining
+			}
+			content, err := pathguard.ReadBounded(file, maxBytes)
+			_ = file.Close()
+			if errors.Is(err, pathguard.ErrFileTooLarge) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if strings.IndexByte(string(content), 0) >= 0 || !utf8.Valid(content) {
+				continue
+			}
+			files = append(files, File{Path: filepath.ToSlash(rel), Content: string(content)})
+			total += int64(len(content))
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := walk(pinned, ""); err != nil {
 		return Snapshot{}, err
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return Snapshot{Files: files}, nil
 }
 
+// readAtMost is a standalone compatibility helper; workspace collection uses
+// the already pinned parent and never reopens an absolute pathname.
 func readAtMost(path string, maxBytes int64) ([]byte, error) {
-	file, err := openNoFollow(path)
+	guard, err := pathguard.New(filepath.Dir(path), maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-
-	content, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(content)) > maxBytes {
+	defer guard.Close()
+	content, err := guard.ReadFile(filepath.Base(path))
+	if errors.Is(err, pathguard.ErrFileTooLarge) {
 		return nil, nil
 	}
-	return content, nil
+	return content, err
 }
 
 func refusedName(name string) bool {

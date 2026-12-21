@@ -66,24 +66,27 @@ func (r *RejectionRepository) LatestByTaskIDs(ctx context.Context, taskIDs []str
 // invalidate every still-active approval for the run (so a pending approval
 // can no longer be consumed), and append the approval.rejected event. If any
 // step fails, none of them land.
-func (r *RejectionRepository) RejectAtomically(ctx context.Context, rejection TaskRejectionRecord, newState string, eventData any) (Event, error) {
+func (r *RejectionRepository) RejectAtomically(ctx context.Context, rejection TaskRejectionRecord, newState string, eventData any, expectedVersion uint64) (Event, error) {
 	raw, err := json.Marshal(eventData)
 	if err != nil {
 		return Event{}, err
 	}
 	var out Event
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current TaskRecord
+		if err := tx.Where("id = ?", rejection.TaskID).First(&current).Error; err != nil {
+			return err
+		}
+		if current.State != "AWAITING_APPROVAL" {
+			return ErrTaskVersionConflict
+		}
 		if err := tx.Create(&rejection).Error; err != nil {
 			return err
 		}
-		result := tx.Model(&TaskRecord{}).Where("id = ?", rejection.TaskID).Updates(map[string]any{
-			"state": newState, "approval_granted": false, "updated_at": time.Now().UTC(),
-		})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return errors.New("task not found for rejection")
+		if err := UpdateTaskCAS(tx, rejection.TaskID, expectedVersion, map[string]any{
+			"state": newState, "approval_granted": false, "approval_signature": "", "approval_nonce": "", "approval_expires_at": 0, "updated_at": time.Now().UTC(),
+		}); err != nil {
+			return err
 		}
 		now := time.Now().UTC()
 		if err := tx.Model(&ApprovalRecord{}).Where("run_id = ? AND invalidated_at IS NULL", rejection.RunID).Update("invalidated_at", now).Error; err != nil {

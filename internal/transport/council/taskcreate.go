@@ -29,7 +29,7 @@ import (
 // rows at startup, and backed by the unique index on
 // task_records.external_key, so a crash between task creation and the
 // caller recording the task ID can never produce a duplicate task.
-func (a *API) createTaskWithPlan(_ context.Context, workspaceID, ownerUserID, requirementText string, acceptance []string, plan schema.ExecutionPlan, externalKey, groupRequirementID string) (string, bool, error) {
+func (a *API) createTaskWithPlan(ctx context.Context, workspaceID, ownerUserID, requirementText string, acceptance []string, plan schema.ExecutionPlan, externalKey, groupRequirementID string) (string, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if externalKey != "" {
@@ -59,10 +59,10 @@ func (a *API) createTaskWithPlan(_ context.Context, workspaceID, ownerUserID, re
 	}
 	now := time.Now().UTC()
 	t := &task{
-		ID: id, State: "AWAITING_APPROVAL", WorkspaceID: workspaceID,
+		ID: id, RowVersion: 1, State: "AWAITING_APPROVAL", WorkspaceID: workspaceID,
 		Title: taskTitleOrFallback("", requirementText), CreatedBy: ownerUserID,
 		Origin: "group_pushdown", Requirement: requirementText,
-		Acceptance: append([]string(nil), acceptance...),
+		Acceptance:  append([]string(nil), acceptance...),
 		PlanVersion: planVersion, ApprovalHash: hash, Plan: plan,
 		OwnerUserID: ownerUserID, ExternalKey: externalKey,
 		GroupRequirementID: groupRequirementID, CreatedAt: now, UpdatedAt: now,
@@ -76,7 +76,7 @@ func (a *API) createTaskWithPlan(_ context.Context, workspaceID, ownerUserID, re
 		acceptanceJSON, _ := json.Marshal(t.Acceptance)
 		planJSON, _ := json.Marshal(plan)
 		rec := &sqlite.TaskRecord{
-			ID: id, OwnerUserID: ownerUserID, WorkspaceID: workspaceID,
+			ID: id, RowVersion: 1, OwnerUserID: ownerUserID, WorkspaceID: workspaceID,
 			Title: t.Title, CreatedBy: ownerUserID, Origin: "group_pushdown",
 			Requirement: requirementText, AcceptanceJSON: acceptanceJSON,
 			State: t.State, PlanVersion: planVersion, ApprovalHash: hash,
@@ -87,15 +87,21 @@ func (a *API) createTaskWithPlan(_ context.Context, workspaceID, ownerUserID, re
 			key := externalKey
 			rec.ExternalKey = &key
 		}
-		if err := a.db.Create(rec).Error; err != nil {
+		if err := a.persistNewTask(ctx, t, rec); err != nil {
 			delete(a.tasks, id)
 			delete(a.taskExternalKeys, externalKey)
 			a.nextID--
+			a.refreshTaskAllocations()
+			if existingID := a.taskExternalKeys[externalKey]; externalKey != "" && existingID != "" {
+				return existingID, false, nil
+			}
 			return "", false, err
 		}
 	}
-	if err := a.append(t, "task.created", t); err != nil {
-		return "", false, err
+	if a.db == nil {
+		if err := a.append(t, "task.created", t); err != nil {
+			return "", false, err
+		}
 	}
 	return id, true, nil
 }

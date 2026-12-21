@@ -91,14 +91,14 @@ type fakeTask struct {
 }
 
 type fakeBridge struct {
-	mu         sync.Mutex
-	tasks      map[string]*fakeTask
-	byKey      map[string]string
-	watchers   map[string][]chan TaskStatus
-	creates    int
-	approvals  int
-	executes   int
-	cancels    int
+	mu          sync.Mutex
+	tasks       map[string]*fakeTask
+	byKey       map[string]string
+	watchers    map[string][]chan TaskStatus
+	creates     int
+	approvals   int
+	executes    int
+	cancels     int
 	failExecute error
 }
 
@@ -212,7 +212,7 @@ type fakeModelWS struct {
 	status string
 }
 
-func (f *fakeModelWS) ModelWorkspace(context.Context, string) (string, string, error) {
+func (f *fakeModelWS) ModelWorkspace(context.Context, string, string) (string, string, error) {
 	return f.wsID, f.status, nil
 }
 

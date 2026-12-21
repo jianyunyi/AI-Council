@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/aicouncil/aicouncil/internal/app/group"
-	"github.com/aicouncil/aicouncil/internal/council/roles"
 	artifactcore "github.com/aicouncil/aicouncil/internal/core/artifact"
+	"github.com/aicouncil/aicouncil/internal/council/roles"
 	storage "github.com/aicouncil/aicouncil/internal/storage/sqlite"
 	"github.com/stretchr/testify/require"
 	"github.com/zeromicro/go-zero/rest/pathvar"
@@ -91,8 +91,13 @@ func TestGroupResultEndToEnd(t *testing.T) {
 		AssigneeMemberID: aiMember, AssigneeAIModelID: "aim_1", AssigneeHandle: "claude-x",
 		Title: "plan the migration", BodyMD: "@claude-x plan the migration",
 		State: group.ReqAwaitingApproval, CurrentProposalID: "prop_1", Version: 1,
-		Cycle: 1, CycleStartAttempt: 1,
+		Cycle: 1, CycleStartAttempt: 1, WorkflowGeneration: 1,
 		CreatedAt: now, UpdatedAt: now, StateChangedAt: now, ProposedAt: &now,
+	}).Error)
+	require.NoError(t, db.Create(&storage.GroupJobRecord{
+		ID: "job_propose_1", GroupID: g.ID, RequirementID: "req_1", Kind: "propose",
+		State: "done", SerialKey: g.ID + ":" + aiMember, Attempts: 1, MaxAttempts: 3,
+		WorkflowGeneration: 1, AvailableAt: now, CreatedAt: now, UpdatedAt: now, FinishedAt: &now,
 	}).Error)
 	require.NoError(t, db.Create(&storage.RequirementProposalRecord{
 		ID: "prop_1", RequirementID: "req_1", GroupID: g.ID, Attempt: 1,

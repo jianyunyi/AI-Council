@@ -70,6 +70,23 @@ func TestRBACPermissionAndTokenLifecycle(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnauthorized)
 }
 
+func TestSelfServiceRoleCannotBeCreatedOrGrantedExtraPermissions(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	require.NoError(t, err)
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	s := New(db)
+	ctx := context.Background()
+
+	require.ErrorIs(t, s.CreateRole(ctx, SelfServiceMemberRole), ErrReservedRole)
+	_, err = s.CreateManagedRole(ctx, SelfServiceMemberRole, []string{"admin:*"})
+	require.ErrorIs(t, err, ErrReservedRole)
+	_, err = s.ReplaceRolePermissions(ctx, SelfServiceMemberRole, []string{"admin:*"})
+	require.ErrorIs(t, err, ErrReservedRole)
+	require.ErrorIs(t, s.GrantPermission(ctx, SelfServiceMemberRole, "admin:*"), ErrReservedRole)
+	require.ErrorIs(t, grantBootstrapPermissions(db, "admin", SelfServiceMemberRole), ErrReservedRole)
+}
+
 func TestTokenRejectsDisabledAndExpiredUsers(t *testing.T) {
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "db.sqlite"))
 	require.NoError(t, err)

@@ -29,6 +29,59 @@ type manifest struct {
 	Entries []entry `json:"entries"`
 }
 
+// Snapshot creates a self-contained SQLite copy, including committed WAL data,
+// while the source database remains online. The output must not already exist.
+// Separate snapshots are individually consistent, not a cross-database transaction.
+func Snapshot(dbPath, output string) (resultErr error) {
+	if dbPath == "" || output == "" {
+		return errors.New("db and output are required")
+	}
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("database must be a regular file")
+	}
+	if _, err = os.Lstat(output); err == nil {
+		return errors.New("snapshot output must not exist")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(output), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(output), ".aicouncil-snapshot-*.db")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary SQLite snapshot: %w", err))
+		}
+	}()
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	db, err := openSQLite(dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, db.Close()) }()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("PRAGMA busy_timeout = 5000"); err != nil {
+		return err
+	}
+	// SQLite accepts an existing empty output; retaining CreateTemp's 0600
+	// permissions protects the plaintext snapshot throughout its creation.
+	if _, err = db.Exec("VACUUM INTO '" + strings.ReplaceAll(name, "'", "''") + "'"); err != nil {
+		return fmt.Errorf("sqlite snapshot: %w", err)
+	}
+	// A same-directory hard link publishes without overwriting a racing output.
+	return os.Link(name, output)
+}
+
 // Create backs up the council database and artifacts. Retained for compatibility.
 func Create(dbPath, artifacts, output string, key []byte) error {
 	return CreateWithRunner(dbPath, "", artifacts, output, key)
@@ -36,7 +89,7 @@ func Create(dbPath, artifacts, output string, key []byte) error {
 
 // CreateWithRunner additionally snapshots the Runner database when runnerDBPath
 // is non-empty, so a restore recovers idempotency/workspace-registry state too.
-func CreateWithRunner(dbPath, runnerDBPath, artifacts, output string, key []byte) error {
+func CreateWithRunner(dbPath, runnerDBPath, artifacts, output string, key []byte) (resultErr error) {
 	if len(key) != 32 {
 		return errors.New("backup key must be 32 bytes")
 	}
@@ -52,30 +105,17 @@ func CreateWithRunner(dbPath, runnerDBPath, artifacts, output string, key []byte
 	if err := os.MkdirAll(filepath.Dir(output), 0700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(output), ".aicouncil-snapshot-*.db")
+	snapshotDirectory, err := os.MkdirTemp(filepath.Dir(output), ".aicouncil-snapshots-")
 	if err != nil {
 		return err
 	}
-	snapshot := tmp.Name()
-	tmp.Close()
-	os.Remove(snapshot)
-	defer os.Remove(snapshot)
-	quoted := strings.ReplaceAll(snapshot, "'", "''")
-	src, err := os.OpenFile(dbPath, os.O_RDONLY, 0)
-	if err != nil {
-		return err
-	}
-	src.Close()
-	db, err := openSQLite(dbPath)
-	if err != nil {
-		return err
-	}
-	_, err = db.Exec("VACUUM INTO '" + quoted + "'")
-	db.Close()
-	if err != nil {
-		return fmt.Errorf("sqlite snapshot: %w", err)
-	}
-	if err = os.MkdirAll(filepath.Dir(output), 0700); err != nil {
+	defer func() {
+		if err := os.RemoveAll(snapshotDirectory); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary SQLite snapshots: %w", err))
+		}
+	}()
+	snapshot := filepath.Join(snapshotDirectory, "council.db")
+	if err = Snapshot(dbPath, snapshot); err != nil {
 		return err
 	}
 	plain, err := os.CreateTemp(filepath.Dir(output), ".aicouncil-archive-*.zip")
@@ -83,7 +123,12 @@ func CreateWithRunner(dbPath, runnerDBPath, artifacts, output string, key []byte
 		return err
 	}
 	name := plain.Name()
-	defer os.Remove(name)
+	defer func() {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary plaintext archive: %w", err))
+		}
+	}()
+	defer plain.Close()
 	zw := zip.NewWriter(plain)
 	entries := []entry{}
 	add := func(path, source string) error {
@@ -106,16 +151,9 @@ func CreateWithRunner(dbPath, runnerDBPath, artifacts, output string, key []byte
 	}
 	if err = add("council.db", snapshot); err == nil {
 		if runnerDBPath != "" {
-			runnerSnapshot := snapshot + ".runner"
-			defer os.Remove(runnerSnapshot)
-			rdb, rerr := openSQLite(runnerDBPath)
-			if rerr != nil {
-				return rerr
-			}
-			_, rerr = rdb.Exec("VACUUM INTO '" + strings.ReplaceAll(runnerSnapshot, "'", "''") + "'")
-			rdb.Close()
-			if rerr != nil {
-				return fmt.Errorf("sqlite runner snapshot: %w", rerr)
+			runnerSnapshot := filepath.Join(snapshotDirectory, "runner.db")
+			if err = Snapshot(runnerDBPath, runnerSnapshot); err != nil {
+				return fmt.Errorf("sqlite runner snapshot: %w", err)
 			}
 			if err = add("runner.db", runnerSnapshot); err != nil {
 				return err

@@ -8,12 +8,12 @@ Windows 安装包包含 Wails 桌面壳、Council 服务和 Workspace Runner。�
 
 桌面壳的 `ExportDiagnostics(destination)` 可生成脱敏支持包；详见 [build/diagnostics.md](build/diagnostics.md)。
 
-AI Council 是一个“多模型协同 + 人工批准执行”的本地优先开发工作台。它将 OpenAI、Anthropic、DeepSeek 等 Provider 归一化为同一契约，先并发产出独立方案，再匿名轮转互审，由 Judge 汇总并进行 Red-team 检查，最终生成需要人工确认的执行计划。
+AI Council 是一个“多模型协同 + 人工批准执行”的本地优先开发工作台。它将 OpenAI、Anthropic、DeepSeek 和 Magpie 本地网关等 Provider 归一化为同一契约，先并发产出独立方案，再匿名轮转互审，由 Judge 汇总并进行 Red-team 检查，最终生成需要人工确认的执行计划。
 
 ## 当前实现
 
 - **核心状态机（Go）**：`Draft → Analyzing → Proposing → Reviewing → Judging → RedTeam → AwaitingApproval → Executing → Verifying`，另有 Replanning、Failed、Cancelled 分支。
-- **Provider 适配器**：OpenAI Responses、Anthropic Messages、DeepSeek Chat Completions；限流和鉴权错误统一归一化；支持重试，按模型价格表估算成本。
+- **Provider 适配器**：OpenAI Responses（包括 Magpie Gateway）、Anthropic Messages、DeepSeek Chat Completions；限流和鉴权错误统一归一化；支持重试，按模型价格表估算成本。
 - **存储**：GORM + 纯 Go SQLite（WAL、`busy_timeout`，启动时执行 `integrity_check`）。保存运行审计、版本化制品（写临时文件后原子替换并校验 SHA-256）和模型调用用量。
 - **Council**：并发独立提案、确定性匿名别名、盲审、过滤自评、预算 meter、Judge 和 Red-team，最后生成执行计划。
 - **审批与执行**：执行计划绑定审批哈希，只能使用一次；批准后通过 gRPC 把 patch、命令和验收条件交给 Runner。执行失败不会自动重试。
@@ -37,7 +37,7 @@ AI Council 是一个“多模型协同 + 人工批准执行”的本地优先开
 ## 本地运行
 
 ```powershell
-$env:GOCACHE="$env:TEMP\ai-council-go-cache"
+$env:GOCACHE="$env:TEMP/ai-council-go-cache"
 go test ./...
 go vet ./...
 go run ./cmd/council-server -listen 127.0.0.1:18080
@@ -46,9 +46,9 @@ pnpm --dir web install
 pnpm --dir web dev
 ```
 
-配置真实 Council Workflow 时设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`（可选）及对应 `*_MODEL`；服务启动后任务 `start` 会执行 Analyze → Propose → Review → Judge → Red-team。Runner gRPC 可通过 `-tls-cert`/`-tls-key` 开启证书热加载。
+配置真实 Council Workflow 时可设置 `OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`（可选）及对应 `*_MODEL`。Magpie profile 在 Provider 页面使用 `provider/model` 格式的模型 ID，Gateway Key 会加密保存；网关地址由服务端 `MAGPIE_BASE_URL` 控制，默认 `http://127.0.0.1:3425/v1`，不会开放给 profile 用户填写。环境变量模式需同时设置 `MAGPIE_API_KEY` 与 `MAGPIE_MODEL`。桌面密钥库也支持保存 Magpie Gateway Key；若走环境变量模式，需在启动桌面应用的环境中设置 `MAGPIE_MODEL`。服务启动后任务 `start` 会执行 Analyze → Propose → Review → Judge → Red-team。Runner gRPC 可通过 `-tls-cert`/`-tls-key` 开启证书热加载。
 
-API Key 只应通过服务端配置或内存 Secret Vault 提供；不会写入 SQLite、制品 JSON、日志或浏览器 URL/localStorage。Runner 默认只读，执行请求必须携带与 run/workspace/plan 完全匹配的 approval hash。
+Provider API Key 和 Magpie Gateway Key 可通过已配置的 Provider profile 或桌面本地密钥库提供；profile 凭据在 SQLite 中仅以 AES-GCM 密文保存，列表只返回掩码信息。密钥明文不写入制品 JSON、日志或浏览器 URL/localStorage。Runner 默认只读，执行请求必须携带与 run/workspace/plan 完全匹配的 approval hash。
 
 ## Execution safety boundaries
 

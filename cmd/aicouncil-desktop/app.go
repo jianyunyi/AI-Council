@@ -203,7 +203,7 @@ func (a *DesktopApp) setStartError(err error) (DesktopStatus, error) {
 
 func (a *DesktopApp) providerEnvironment() (map[string]string, error) {
 	environment := make(map[string]string)
-	for _, provider := range []string{"openai", "deepseek", "anthropic"} {
+	for _, provider := range []string{"openai", "deepseek", "anthropic", "magpie"} {
 		secretKey, environmentKey, _ := providerSecret(provider)
 		value, err := a.store.Get(context.Background(), secretKey)
 		if errors.Is(err, desktop.ErrSecretNotFound) {
@@ -225,6 +225,8 @@ func providerSecret(provider string) (secretKey, environmentKey string, ok bool)
 		return "provider.deepseek", "DEEPSEEK_API_KEY", true
 	case "anthropic":
 		return "provider.anthropic", "ANTHROPIC_API_KEY", true
+	case "magpie":
+		return "provider.magpie", "MAGPIE_API_KEY", true
 	default:
 		return "", "", false
 	}

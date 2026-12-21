@@ -17,6 +17,7 @@ import (
 
 var ErrUnauthorized = errors.New("unauthorized")
 var ErrForbidden = errors.New("forbidden")
+var ErrReservedRole = errors.New("reserved role cannot be managed")
 
 type Identity struct {
 	UserID      string
@@ -112,10 +113,16 @@ func (s *Service) SetPassword(ctx context.Context, subject, password string) err
 }
 
 func (s *Service) CreateRole(ctx context.Context, name string) error {
+	if name == SelfServiceMemberRole {
+		return ErrReservedRole
+	}
 	return s.db.WithContext(ctx).Create(&sqlite.RoleRecord{ID: name, Name: name}).Error
 }
 
 func (s *Service) GrantPermission(ctx context.Context, role, permission string) error {
+	if role == SelfServiceMemberRole {
+		return ErrReservedRole
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var roleRecord sqlite.RoleRecord
 		if err := tx.Where("name = ?", role).First(&roleRecord).Error; err != nil {
@@ -419,6 +426,9 @@ func (s *Service) RevokePresentedToken(ctx context.Context, token string) (bool,
 }
 
 func (s *Service) CreateManagedRole(ctx context.Context, name string, permissions []string) (Role, error) {
+	if name == SelfServiceMemberRole {
+		return Role{}, ErrReservedRole
+	}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&sqlite.RoleRecord{ID: name, Name: name}).Error; err != nil {
 			return err
@@ -441,6 +451,9 @@ func (s *Service) CreateManagedRole(ctx context.Context, name string, permission
 }
 
 func (s *Service) ReplaceRolePermissions(ctx context.Context, name string, permissions []string) (Role, error) {
+	if name == SelfServiceMemberRole {
+		return Role{}, ErrReservedRole
+	}
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return replaceRolePermissions(tx, name, permissions) }); err != nil {
 		return Role{}, err
 	}
@@ -551,6 +564,9 @@ func replaceUserRoles(tx *gorm.DB, userID string, roleNames []string) error {
 }
 
 func replaceRolePermissions(tx *gorm.DB, roleName string, permissionNames []string) error {
+	if roleName == SelfServiceMemberRole {
+		return ErrReservedRole
+	}
 	var role sqlite.RoleRecord
 	if err := tx.Where("name = ?", roleName).First(&role).Error; err != nil {
 		return err

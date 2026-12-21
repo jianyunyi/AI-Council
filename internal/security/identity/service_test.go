@@ -42,12 +42,51 @@ func TestRegisterVerifyEmailAndPasswordResetRevokeSessions(t *testing.T) {
 	require.ErrorIs(t, err, rbac.ErrUnauthorized)
 	_, account, err := auth.Login(ctx, "alice@example.com", "a different long password", time.Hour)
 	require.NoError(t, err)
-	require.Contains(t, account.Roles, "member")
+	require.Contains(t, account.Roles, rbac.SelfServiceMemberRole)
+	require.NotContains(t, account.Roles, "member")
 	require.Contains(t, account.Permissions, "task:read")
 	require.Contains(t, account.Permissions, "task:write")
 	require.NotContains(t, account.Permissions, "task:approve")
 	require.NotContains(t, account.Permissions, "task:execute")
 	require.NotContains(t, account.Permissions, "admin:users")
+}
+
+func TestRegistrationDoesNotInheritPrivilegedMemberRole(t *testing.T) {
+	ctx := context.Background()
+	identity, auth := testService(t)
+	db := identity.db
+	require.NoError(t, auth.SeedPermissions(ctx))
+	var adminPermission sqlite.PermissionRecord
+	require.NoError(t, db.Where("name = ?", "admin:*").First(&adminPermission).Error)
+	require.NoError(t, db.Create(&sqlite.RoleRecord{ID: "member", Name: "member"}).Error)
+	require.NoError(t, db.Create(&sqlite.RolePermissionRecord{RoleID: "member", PermissionID: adminPermission.ID}).Error)
+
+	verify, err := identity.RegisterEmail(ctx, "new-user@example.com", "correct horse battery staple")
+	require.NoError(t, err)
+	require.NoError(t, identity.VerifyEmail(ctx, verify))
+	_, account, err := auth.Login(ctx, "new-user@example.com", "correct horse battery staple", time.Hour)
+	require.NoError(t, err)
+	require.Contains(t, account.Roles, rbac.SelfServiceMemberRole)
+	require.NotContains(t, account.Roles, "member")
+	require.NotContains(t, account.Permissions, "admin:*")
+	require.NotContains(t, account.Permissions, "admin:users")
+}
+
+func TestRegistrationFailsClosedIfReservedRoleHasUnexpectedPermission(t *testing.T) {
+	ctx := context.Background()
+	identity, auth := testService(t)
+	db := identity.db
+	require.NoError(t, auth.SeedPermissions(ctx))
+	var adminPermission sqlite.PermissionRecord
+	require.NoError(t, db.Where("name = ?", "admin:*").First(&adminPermission).Error)
+	require.NoError(t, db.Create(&sqlite.RoleRecord{ID: rbac.SelfServiceMemberRole, Name: rbac.SelfServiceMemberRole}).Error)
+	require.NoError(t, db.Create(&sqlite.RolePermissionRecord{RoleID: rbac.SelfServiceMemberRole, PermissionID: adminPermission.ID}).Error)
+
+	_, err := identity.RegisterEmail(ctx, "blocked-user@example.com", "correct horse battery staple")
+	require.ErrorContains(t, err, "reserved self-service role has unexpected permission")
+	var count int64
+	require.NoError(t, db.Model(&sqlite.UserRecord{}).Where("subject = ?", "blocked-user@example.com").Count(&count).Error)
+	require.Zero(t, count)
 }
 
 func TestResetRequestDoesNotRevealMissingEmail(t *testing.T) {

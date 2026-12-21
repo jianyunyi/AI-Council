@@ -6,6 +6,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/aicouncil/aicouncil/internal/storage/sqlite"
 )
 
 // P8: red-team gate, D1 approval, push-down, mirroring.
@@ -240,6 +243,17 @@ func TestMirrorSuccessAndFailureCard(t *testing.T) {
 		}
 		return n
 	}
+	waitKindCount := func(gid, rid, kind string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if countKind(gid, rid, kind) >= want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s cards = %d, want >= %d (timeout)", kind, countKind(gid, rid, kind), want)
+	}
 
 	// Success path.
 	g1 := e.mkGroup(t)
@@ -247,6 +261,9 @@ func TestMirrorSuccessAndFailureCard(t *testing.T) {
 	if _, err := e.svc.Approve(ctx, alice, g1.ID, r1.ID, ApproveInput{}); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the task in EXECUTING until the async mirror has recorded that
+	// phase; otherwise a fast completion may legitimately be its first sample.
+	waitKindCount(g1.ID, r1.ID, KindTaskStatus, 1)
 	e.bridge.finish("task_pd:"+r1.ID+":1", "SUCCEEDED")
 	e.waitState(t, g1.ID, r1.ID, ReqExecuted)
 	if n := countKind(g1.ID, r1.ID, KindTaskStatus); n < 2 {
@@ -331,5 +348,92 @@ func TestPushdownDisabledKeepsP7Behavior(t *testing.T) {
 	}
 	if _, err := e.svc.Approve(ctx, alice, g.ID, req.ID, ApproveInput{}); codeOf(err) != "pushdown_unavailable" {
 		t.Fatalf("approve while disabled: code = %q, want pushdown_unavailable", codeOf(err))
+	}
+}
+
+func TestRedTeamFinishRejectsStaleLeaseEpoch(t *testing.T) {
+	e := newP8Env(t)
+	ctx := context.Background()
+	g := e.mkGroup(t)
+	view := e.passToAwaiting(t, g)
+	req, err := e.reqs.GetRequirement(ctx, view.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks, err := e.svc.pd().ListChecks(ctx, req.ID)
+	if err != nil || len(checks) == 0 {
+		t.Fatalf("red-team checks = %d, err = %v", len(checks), err)
+	}
+	check := checks[len(checks)-1]
+	won, err := e.svc.pd().TransitionCheck(ctx, check.ID, []string{RTClear}, map[string]any{"status": RTQueued, "finished_at": nil})
+	if err != nil || !won {
+		t.Fatalf("requeue check: won = %v, err = %v", won, err)
+	}
+
+	now := *e.clock
+	job := &sqlite.GroupJobRecord{
+		ID: "job_redteam_fence", GroupID: g.ID, RequirementID: req.ID,
+		Kind: JobKindRedTeam, TargetID: check.ID, State: "queued",
+		SerialKey: g.ID + ":redteam-fence", MaxAttempts: 3,
+		AvailableAt: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := e.reqs.EnqueueJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-old", now, now.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("initial claim: claimed = %v, err = %v", claimed, err)
+	}
+	old, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.reqs.FailOrRetryJob(ctx, old.ID, "worker-old", old.LeaseEpoch, now.Add(time.Second), 0, errors.New("simulate lease handoff")); err != nil {
+		t.Fatal(err)
+	}
+	retryAt := now.Add(2 * time.Second)
+	if claimed, err := e.reqs.ClaimJob(ctx, job.ID, "worker-new", retryAt, retryAt.Add(time.Minute)); err != nil || !claimed {
+		t.Fatalf("replacement claim: claimed = %v, err = %v", claimed, err)
+	}
+
+	if err := e.svc.rtFinish(ctx, &check, req, RTError, "", nil, nil, "stale result", "worker-old", old, nil); err == nil {
+		t.Fatal("stale worker unexpectedly committed a red-team result")
+	}
+	gotCheck, err := e.svc.pd().GetCheck(ctx, check.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCheck.Status != RTQueued {
+		t.Fatalf("check status = %q, want unchanged queued", gotCheck.Status)
+	}
+	current, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.State != "running" || current.LeaseOwner != "worker-new" || current.LeaseEpoch != old.LeaseEpoch+1 {
+		t.Fatalf("replacement job lease = %+v, want worker-new at next epoch", current)
+	}
+	if err := e.repo.DB().Model(&sqlite.GroupJobRecord{}).Where("id = ?", job.ID).Update("max_attempts", current.Attempts).Error; err != nil {
+		t.Fatal(err)
+	}
+	state, err := e.reqs.FailOrRetryJob(ctx, current.ID, "worker-new", current.LeaseEpoch, retryAt.Add(time.Second), 0, errors.New("exhaust current epoch"))
+	if err != nil || state != "failed" {
+		t.Fatalf("exhaust current epoch: state = %q, err = %v", state, err)
+	}
+	if err := e.svc.requeueExpired(ctx); err != nil {
+		t.Fatalf("recovery scan could not finalize the failed red-team job: %v", err)
+	}
+	gotCheck, err = e.svc.pd().GetCheck(ctx, check.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotCheck.Status != RTError {
+		t.Fatalf("recovered check status = %q, want error", gotCheck.Status)
+	}
+	finalized, err := e.reqs.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finalized.FinalizedAt == nil || finalized.LeaseEpoch != current.LeaseEpoch {
+		t.Fatalf("recovered job finalization = %+v, want current epoch finalized", finalized)
 	}
 }

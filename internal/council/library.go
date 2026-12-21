@@ -23,8 +23,13 @@ var errNoSeats = errors.New("no seats configured")
 // seat is tried. willFailover is true when another seat follows.
 type FailoverHook func(failure SeatFailure, willFailover bool)
 
+// FailoverErrorHook is the error-returning variant used when processing a
+// failure requires a durable side effect before failover may continue.
+type FailoverErrorHook func(failure SeatFailure, willFailover bool) error
+
 type failoverConfig struct {
-	onFailure FailoverHook
+	onFailure      FailoverHook
+	onFailureError FailoverErrorHook
 }
 
 // FailoverOption configures JudgeProposals and RedTeamDecision.
@@ -33,6 +38,12 @@ type FailoverOption func(*failoverConfig)
 // OnSeatFailure registers a hook that runs after each failed seat.
 func OnSeatFailure(hook FailoverHook) FailoverOption {
 	return func(c *failoverConfig) { c.onFailure = hook }
+}
+
+// OnSeatFailureError registers an error-returning hook. A hook error stops
+// failover immediately and is returned to the caller.
+func OnSeatFailureError(hook FailoverErrorHook) FailoverOption {
+	return func(c *failoverConfig) { c.onFailureError = hook }
 }
 
 // ReviewProposal runs a blind peer review of ONE proposal by N reviewers,
@@ -108,6 +119,11 @@ func runFailover[T any](seats []Seat, unavailable error, opts []FailoverOption, 
 		failures = append(failures, failure)
 		if cfg.onFailure != nil {
 			cfg.onFailure(failure, i+1 < len(seats))
+		}
+		if cfg.onFailureError != nil {
+			if hookErr := cfg.onFailureError(failure, i+1 < len(seats)); hookErr != nil {
+				return Generated[T]{}, failures, fmt.Errorf("seat failure hook: %w", hookErr)
+			}
 		}
 	}
 	return Generated[T]{}, failures, fmt.Errorf("%w: %v", unavailable, lastErr)

@@ -9,26 +9,39 @@ import (
 // ProfileInfo is the masked view of a provider profile. It never carries keys.
 type ProfileInfo struct {
 	ID           string
+	OwnerUserID  string
 	Name         string
-	ProviderType string // "openai" | "anthropic" | "deepseek"
+	ProviderType string // "openai" | "anthropic" | "deepseek" | "magpie"
 	Enabled      bool
 	HasKey       bool
 }
 
 var ErrProfileNotFound = errors.New("provider profile not found")
 
-// ProfileLookup resolves a provider profile by ID. In this codebase profiles
-// are stored per owner, but AI models are an admin-enabled registry keyed by
-// profile ID (the enabling actor is recorded as CreatedBy), so the lookup is
-// by ID alone.
+// AccessScope is the ownership boundary for registry operations. The zero value
+// scopes to ownerless legacy records; only GlobalAdminScope permits all owners.
+type AccessScope struct {
+	ownerID     string
+	globalAdmin bool
+}
+
+func OwnerScope(ownerID string) AccessScope { return AccessScope{ownerID: ownerID} }
+
+// GlobalAdminScope is reserved for callers that explicitly authorized admin:*.
+func GlobalAdminScope() AccessScope { return AccessScope{globalAdmin: true} }
+
+func (s AccessScope) OwnerID() string     { return s.ownerID }
+func (s AccessScope) IsGlobalAdmin() bool { return s.globalAdmin }
+
+// ProfileLookup resolves a provider profile within an explicit ownership scope.
 type ProfileLookup interface {
-	GetProfile(ctx context.Context, id string) (ProfileInfo, error)
+	GetProfile(ctx context.Context, id string, scope AccessScope) (ProfileInfo, error)
 }
 
 // ModelLister returns the models a profile can serve. May be nil, in which
 // case created models carry a model_unverified warning.
 type ModelLister interface {
-	ListModels(ctx context.Context, profileID string) ([]string, error)
+	ListModels(ctx context.Context, profileID string, scope AccessScope) ([]string, error)
 }
 
 // WorkspaceProvisioner creates and archives workspaces on behalf of the
@@ -65,6 +78,7 @@ var (
 	errProfileMissing = newErr(http.StatusUnprocessableEntity, "profile_not_found", "provider profile not found")
 	errProfileOff     = newErr(http.StatusUnprocessableEntity, "profile_disabled", "provider profile is disabled")
 	errProfileNoKey   = newErr(http.StatusUnprocessableEntity, "profile_key_missing", "provider profile has no API key")
+	errProfileOwner   = newErr(http.StatusUnprocessableEntity, "profile_owner_mismatch", "provider profile owner must match the AI model owner")
 	errModelNotOffer  = newErr(http.StatusUnprocessableEntity, "model_not_offered", "model is not offered by this provider profile")
 	errConflict       = newErr(http.StatusConflict, "conflict", "handle or (profile, model) already enabled")
 	errNotFound       = newErr(http.StatusNotFound, "not_found", "ai model not found")

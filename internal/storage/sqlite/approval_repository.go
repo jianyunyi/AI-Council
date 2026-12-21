@@ -50,7 +50,7 @@ func (r *ApprovalRepository) Consume(ctx context.Context, runID string, planVers
 // ConsumeAndMarkExecuting atomically consumes an approved snapshot and moves
 // the matching persisted task into EXECUTING. A false result leaves both rows
 // unchanged, so another process cannot lose an approval on a stale task state.
-func (r *ApprovalRepository) ConsumeAndMarkExecuting(ctx context.Context, runID string, planVersion int, snapshotHash string) (bool, error) {
+func (r *ApprovalRepository) ConsumeAndMarkExecuting(ctx context.Context, runID string, planVersion int, snapshotHash string, expectedVersion uint64) (bool, error) {
 	now := time.Now().UTC()
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		consumed := tx.Model(&ApprovalRecord{}).
@@ -62,19 +62,58 @@ func (r *ApprovalRepository) ConsumeAndMarkExecuting(ctx context.Context, runID 
 		if consumed.RowsAffected != 1 {
 			return errApprovalNotActive
 		}
-		started := tx.Model(&TaskRecord{}).
-			Where("id = ? AND state = ? AND plan_version = ? AND approval_hash = ? AND approval_granted = ?", runID, "AWAITING_APPROVAL", planVersion, snapshotHash, true).
-			Update("state", "EXECUTING")
-		if started.Error != nil {
-			return started.Error
+		// Check state as well as the version: only the immutable approved plan
+		// can consume this credential. The outer transaction rolls back consume.
+		var current TaskRecord
+		if err := tx.First(&current, "id = ?", runID).Error; err != nil {
+			return err
 		}
-		if started.RowsAffected != 1 {
+		if current.RowVersion != expectedVersion {
+			return ErrTaskVersionConflict
+		}
+		if current.State != "AWAITING_APPROVAL" || current.PlanVersion != planVersion || current.ApprovalHash != snapshotHash || !current.ApprovalGranted {
 			return errApprovalNotActive
 		}
-		return nil
+		if err := UpdateTaskCAS(tx, runID, expectedVersion, map[string]any{"state": "EXECUTING", "updated_at": now}); err != nil {
+			return err
+		}
+		_, err := NewEventRepository(tx).Append(ctx, runID, "state.changed", map[string]string{"state": "EXECUTING"})
+		return err
 	})
 	if errors.Is(err, errApprovalNotActive) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// GrantTaskApproval stores the exact Runner credential and its Council approval
+// in the same transaction. A crash cannot leave an active approval paired with
+// credentials from a previous approval of the same plan.
+func (r *ApprovalRepository) GrantTaskApproval(ctx context.Context, record ApprovalRecord, signature string, expiresAt int64, nonce string, expectedVersion uint64) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		if err := tx.Model(&ApprovalRecord{}).Where("run_id = ? AND invalidated_at IS NULL", record.RunID).Update("invalidated_at", now).Error; err != nil {
+			return err
+		}
+		if err := tx.Create(&record).Error; err != nil {
+			return err
+		}
+		var current TaskRecord
+		if err := tx.First(&current, "id = ?", record.RunID).Error; err != nil {
+			return err
+		}
+		if current.RowVersion != expectedVersion {
+			return ErrTaskVersionConflict
+		}
+		if current.State != "AWAITING_APPROVAL" || current.PlanVersion != record.PlanVersion || current.ApprovalHash != record.SnapshotHash {
+			return errApprovalNotActive
+		}
+		if err := UpdateTaskCAS(tx, record.RunID, expectedVersion, map[string]any{
+			"approval_granted": true, "approval_signature": signature, "approval_expires_at": expiresAt, "approval_nonce": nonce, "updated_at": now,
+		}); err != nil {
+			return err
+		}
+		_, err := NewEventRepository(tx).Append(ctx, record.RunID, "approval.created", map[string]any{"plan_version": record.PlanVersion, "approval_hash": record.SnapshotHash})
+		return err
+	})
 }

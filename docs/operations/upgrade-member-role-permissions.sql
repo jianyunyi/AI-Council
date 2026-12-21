@@ -1,12 +1,17 @@
--- Upgrade correction: strip task:approve / task:execute from the built-in
+-- Historical correction: strip task:approve / task:execute from the legacy
 -- "member" role in databases created before the separation-of-duties fix.
 --
--- Background: self-service registration used to grant the member role
+-- Background: old self-service registration used to grant the member role
 -- task:approve and task:execute, so a freshly registered user could draft,
--- approve and execute their own tasks. The code fix (AssignDefaultMemberRole)
--- only changes what NEW registrations receive; it never removes grants that
--- an existing database already stored. Run this script ONCE against the
--- Council database of any deployment whose data predates the fix.
+-- approve and execute their own tasks. New registrations now receive the
+-- dedicated, reserved "self_service_member" role. This script only removes
+-- the two historically known grants from the legacy role; it does not migrate
+-- users or remove other privileges. Before production rollout, inventory every
+-- user assigned to "member" and its full permission set. If it was used for a
+-- bootstrap administrator or has other privileged grants, manually move
+-- ordinary self-registered accounts to self_service_member and preserve the
+-- administrator on an explicit administrator role. Do not treat this script
+-- as a complete role migration without that review.
 --
 -- Properties:
 --   * Table/column names verified against the GORM models in

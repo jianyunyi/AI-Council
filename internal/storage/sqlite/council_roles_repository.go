@@ -102,9 +102,15 @@ func (r *CouncilRolesRepository) DeleteSet(ctx context.Context, ownerID, scopeTy
 // upserted with the task's current state; an existing row only gains the
 // snapshot.
 func (r *CouncilRolesRepository) SaveCouncilConfig(ctx context.Context, runID, state string, configJSON []byte) error {
+	return r.SaveCouncilConfigTx(r.db.WithContext(ctx), runID, state, configJSON)
+}
+
+// SaveCouncilConfigTx writes the resolved snapshot using the caller's
+// transaction, so it can commit atomically with the corresponding task state.
+func (r *CouncilRolesRepository) SaveCouncilConfigTx(tx *gorm.DB, runID, state string, configJSON []byte) error {
 	now := time.Now().UTC()
 	record := RunRecord{ID: runID, State: state, Version: 1, CouncilConfigJSON: configJSON, CreatedAt: now, UpdatedAt: now}
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},
 		DoUpdates: clause.Assignments(map[string]any{"council_config_json": configJSON, "updated_at": now}),
 	}).Create(&record).Error

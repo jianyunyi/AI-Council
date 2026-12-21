@@ -97,10 +97,10 @@ func (s *Service) buildResultReviewPrompt(ctx context.Context, req *sqlite.Group
 // for the next cycle's first proposal prompt (priorFeedback). Only
 // decided verdicts are rendered — the round is closed, so they are
 // public — and the requester's revision note rides along.
-func (s *Service) resultFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) string {
+func (s *Service) resultFeedback(ctx context.Context, req *sqlite.GroupRequirementRecord) (string, error) {
 	rounds, err := s.reviewRepo().ListRounds(ctx, req.ID)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var last *sqlite.ReviewRoundRecord
 	for i := range rounds {
@@ -110,15 +110,15 @@ func (s *Service) resultFeedback(ctx context.Context, req *sqlite.GroupRequireme
 		}
 	}
 	if last == nil {
-		return ""
+		return "", nil
 	}
 	decs, err := s.reviewRepo().ListDecisions(ctx, last.ID)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	authors, _, err := s.authorMap(ctx, req.GroupID)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Result review of your previous execution (cycle %d) ended with result request_changes. "+
@@ -138,5 +138,5 @@ func (s *Service) resultFeedback(ctx context.Context, req *sqlite.GroupRequireme
 	if strings.TrimSpace(last.RevisionNote) != "" {
 		fmt.Fprintf(&b, "Note from the requester: %s\n", truncateRunes(last.RevisionNote, 1000))
 	}
-	return b.String()
+	return b.String(), nil
 }

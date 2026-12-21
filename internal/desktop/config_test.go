@@ -58,6 +58,23 @@ func TestConfigNonWindowsUsesUserConfigDirectory(t *testing.T) {
 	if cfg.RunnerBinary != "workspace-runner" {
 		t.Errorf("RunnerBinary = %q, want workspace-runner", cfg.RunnerBinary)
 	}
+	if cfg.AllowCommandExecution {
+		t.Fatal("command execution must be disabled by default")
+	}
+}
+
+func TestConfigExplicitlyOptsIntoCommandExecution(t *testing.T) {
+	for _, value := range []string{"", "0", "false", "true", "yes", " 1 ", "1"} {
+		t.Run(value, func(t *testing.T) {
+			cfg, err := LoadConfig(map[string]string{"GOOS": "linux", "XDG_CONFIG_HOME": t.TempDir(), "AI_COUNCIL_ALLOW_COMMAND_EXECUTION": value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AllowCommandExecution != (value == "1") {
+				t.Fatalf("AllowCommandExecution = %t for %q, want explicit 1 only", cfg.AllowCommandExecution, value)
+			}
+		})
+	}
 }
 
 func TestConfigNilEnvironmentUsesRuntimeGOOS(t *testing.T) {

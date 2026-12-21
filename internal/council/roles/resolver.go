@@ -135,9 +135,9 @@ func resolvedFromRecords(set sqlite.CouncilRoleAssignmentSetRecord, records []sq
 }
 
 // providerOrder is the fixed vendor order the pre-assignment factory used
-// when building seats (openai, deepseek, anthropic). The legacy default
-// keeps it exactly, so judge/red-team pick the same first provider.
-var providerOrder = []string{"openai", "deepseek", "anthropic"}
+// when building seats. The legacy default keeps the original order first,
+// so judge/red-team pick the same provider when older profiles are present.
+var providerOrder = []string{"openai", "deepseek", "anthropic", "magpie"}
 
 // LegacyDefault reproduces the v0.2.1 seat composition from the account's
 // profiles: one seat per provider (the first keyed profile per provider, in

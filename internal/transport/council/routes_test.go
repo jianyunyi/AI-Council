@@ -3,6 +3,8 @@ package council
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	appTask "github.com/aicouncil/aicouncil/internal/app/task"
@@ -14,6 +16,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/zeromicro/go-zero/rest/pathvar"
@@ -50,14 +53,16 @@ func (c *routeCouncil) ReviewExecution(context.Context, string, schema.Verificat
 var _ appTask.CouncilPort = (*routeCouncil)(nil)
 
 type routeRunner struct {
-	registerReq *runnerv1.RegisterWorkspaceRequest
-	registerErr error
-	registers   int
-	req         *runnerv1.ExecuteApprovedPlanRequest
-	calls       int
-	response    *runnerv1.ExecuteApprovedPlanResponse
-	err         error
-	context     *runnerv1.ReadWorkspaceContextResponse
+	registerReq      *runnerv1.RegisterWorkspaceRequest
+	registerErr      error
+	registerResponse *runnerv1.RegisterWorkspaceResponse
+	registerNil      bool
+	registers        int
+	req              *runnerv1.ExecuteApprovedPlanRequest
+	calls            int
+	response         *runnerv1.ExecuteApprovedPlanResponse
+	err              error
+	context          *runnerv1.ReadWorkspaceContextResponse
 }
 
 func (r *routeRunner) RegisterWorkspace(_ context.Context, req *runnerv1.RegisterWorkspaceRequest, _ ...grpc.CallOption) (*runnerv1.RegisterWorkspaceResponse, error) {
@@ -65,6 +70,12 @@ func (r *routeRunner) RegisterWorkspace(_ context.Context, req *runnerv1.Registe
 	r.registers++
 	if r.registerErr != nil {
 		return nil, r.registerErr
+	}
+	if r.registerNil {
+		return nil, nil
+	}
+	if r.registerResponse != nil {
+		return r.registerResponse, nil
 	}
 	return &runnerv1.RegisterWorkspaceResponse{Root: "normalized", IsGit: true, Dirty: true}, nil
 }
@@ -142,6 +153,7 @@ func TestPersistentAPIRehydratesWorkspaceFacts(t *testing.T) {
 	rec := httptest.NewRecorder()
 	create(rec, httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewBufferString(`{"root":"repo"}`)))
 	require.Equal(t, http.StatusCreated, rec.Code)
+	require.Equal(t, "repo", a.runnerClient.(*routeRunner).registerReq.RelativePath)
 	b := NewPersistentAPI(db)
 	require.Len(t, b.workspaces, 1)
 	for _, ws := range b.workspaces {
@@ -186,7 +198,8 @@ func TestCreateWorkspaceReusesRegisteredRoot(t *testing.T) {
 	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &firstEnvelope))
 	require.NoError(t, json.Unmarshal(second.Body.Bytes(), &secondEnvelope))
 	require.Equal(t, firstEnvelope.Data.(map[string]any)["id"], secondEnvelope.Data.(map[string]any)["id"])
-	require.Equal(t, 1, runner.registers)
+	require.Equal(t, 2, runner.registers)
+	require.Equal(t, firstEnvelope.Data.(map[string]any)["id"], runner.registerReq.WorkspaceId)
 }
 
 func TestCreateWorkspaceRequiresSuccessfulRunnerRegistration(t *testing.T) {
@@ -198,17 +211,67 @@ func TestCreateWorkspaceRequiresSuccessfulRunnerRegistration(t *testing.T) {
 	runner := &routeRunner{registerErr: errors.New("runner rejected")}
 	a := NewPersistentAPI(db).WithRunnerClient(runner)
 	handler := routeHandler(t, a.Routes(), http.MethodPost, "/api/v1/workspaces")
-	for _, root := range []string{`C:\outside`, `../outside`, `/outside`} {
+	for _, root := range []string{"", ".", `C:\outside`, `C:outside`, `../outside`, `repo/../outside`, `/outside`, `repo:outside`, `repo\outside`} {
+		body, err := json.Marshal(workspaceRequest{Root: root})
+		require.NoError(t, err)
 		rec := httptest.NewRecorder()
-		handler(rec, withUser(httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewBufferString(`{"root":"`+root+`"}`)), "alice"))
+		handler(rec, withUser(httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewReader(body)), "alice", "workspace:write"))
 		require.Equal(t, http.StatusBadRequest, rec.Code, root)
 	}
+	require.Zero(t, runner.registers, "invalid roots must be rejected before Runner registration")
 	rec := httptest.NewRecorder()
-	handler(rec, withUser(httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewBufferString(`{"root":"repo"}`)), "alice"))
+	handler(rec, withUser(httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewBufferString(`{"root":"repo"}`)), "alice", "workspace:write"))
 	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Equal(t, 1, runner.registers)
 	var count int64
 	require.NoError(t, db.Model(&storage.WorkspaceRecord{}).Count(&count).Error)
 	require.Zero(t, count)
+}
+
+func TestCreateWorkspaceUsesPerUserRunnerNamespaces(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "users.db"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	runner := &routeRunner{}
+	a := NewPersistentAPI(db).WithRunnerClient(runner)
+	handler := routeHandler(t, a.Routes(), http.MethodPost, "/api/v1/workspaces")
+	create := func(userID string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/workspaces", bytes.NewBufferString(`{"root":"repo"}`))
+		handler(rec, withUser(req, userID, "workspace:write"))
+		return rec
+	}
+	wantPath := func(userID string) string {
+		digest := sha256.Sum256([]byte(userID))
+		return "users/" + hex.EncodeToString(digest[:]) + "/repo"
+	}
+
+	aliceFirst := create("internal-user-alice")
+	require.Equal(t, http.StatusCreated, aliceFirst.Code, aliceFirst.Body.String())
+	require.Equal(t, wantPath("internal-user-alice"), runner.registerReq.RelativePath)
+	var aliceWorkspace storage.WorkspaceRecord
+	require.NoError(t, db.Where("id = ?", "workspace-1").First(&aliceWorkspace).Error)
+	require.Equal(t, "internal-user-alice", aliceWorkspace.OwnerUserID)
+	require.Equal(t, wantPath("internal-user-alice"), aliceWorkspace.RunnerPath)
+
+	aliceAgain := create("internal-user-alice")
+	require.Equal(t, http.StatusOK, aliceAgain.Code, aliceAgain.Body.String())
+	require.Equal(t, 2, runner.registers, "same owner and root should reconcile the existing workspace ID with Runner")
+	require.Contains(t, aliceAgain.Body.String(), `"id":"workspace-1"`)
+
+	bob := create("internal-user-bob")
+	require.Equal(t, http.StatusCreated, bob.Code, bob.Body.String())
+	require.Equal(t, 3, runner.registers)
+	require.Equal(t, wantPath("internal-user-bob"), runner.registerReq.RelativePath)
+	require.NotEqual(t, wantPath("internal-user-alice"), runner.registerReq.RelativePath)
+
+	var bobWorkspace storage.WorkspaceRecord
+	require.NoError(t, db.Where("id = ?", "workspace-2").First(&bobWorkspace).Error)
+	require.Equal(t, "internal-user-bob", bobWorkspace.OwnerUserID)
+	require.Equal(t, wantPath("internal-user-bob"), bobWorkspace.RunnerPath)
+	require.NotEqual(t, aliceWorkspace.RunnerPath, bobWorkspace.RunnerPath)
 }
 
 func TestPersistentAPIRestoresSequenceAcrossRestart(t *testing.T) {
@@ -421,7 +484,7 @@ func TestPersistentAPIExecutionFailurePersistsFailed(t *testing.T) {
 	require.NoError(t, err)
 	sqlDB, _ := db.DB()
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	runner := &routeRunner{response: &runnerv1.ExecuteApprovedPlanResponse{Status: "FAILED", ErrorCode: "command_failed"}}
+	runner := &routeRunner{response: &runnerv1.ExecuteApprovedPlanResponse{RequestId: "task-1:1", Status: "FAILED", ErrorCode: "command_failed"}}
 	a := NewPersistentAPI(db).WithRunnerClient(runner)
 	registerWorkspace(a, "ws")
 	a.tasks["task-1"] = &task{ID: "task-1", State: "AWAITING_APPROVAL", WorkspaceID: "ws", PlanVersion: 1, ApprovalHash: "hash", Approved: true}
@@ -518,6 +581,43 @@ func TestPersistentAPIResumesPersistedExecutingTaskWithStableRequestID(t *testin
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "task-1:1", runner.req.RequestId)
 	require.Equal(t, "SUCCEEDED", a.tasks["task-1"].State)
+}
+
+// A crash after ConsumeAndMarkExecuting must not discard the Runner credential.
+func TestPersistentAPIRebuildsExecutingTaskRunnerCredential(t *testing.T) {
+	db, err := storage.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	require.NoError(t, err)
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	plan := schema.ExecutionPlan{Version: 1, Acceptance: []string{"ok"}}
+	signer := testApprovalSigner(t)
+	expires := time.Now().Add(10 * time.Minute).Unix()
+	nonce := "restart-nonce"
+	signature, err := signer.Sign("task-restart", "ws", 1, plan, expires, nonce)
+	require.NoError(t, err)
+	planJSON, err := json.Marshal(plan)
+	require.NoError(t, err)
+	acceptanceJSON, err := json.Marshal(plan.Acceptance)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&storage.TaskRecord{ID: "task-restart", WorkspaceID: "ws", State: "EXECUTING", PlanVersion: 1, ApprovalHash: "ui-hash", ApprovalGranted: true, ApprovalSignature: signature, ApprovalExpiresAt: expires, ApprovalNonce: nonce, AcceptanceJSON: acceptanceJSON, PlanJSON: planJSON}).Error)
+	consumedAt := time.Now().UTC()
+	require.NoError(t, db.Create(&storage.ApprovalRecord{ID: "approval-restart", RunID: "task-restart", PlanVersion: 1, SnapshotHash: "ui-hash", Decision: "approved", ConsumedAt: &consumedAt}).Error)
+	require.NoError(t, db.Create(&storage.WorkspaceRecord{ID: "ws", CanonicalRoot: "/workspace"}).Error)
+	runner := &routeRunner{}
+	reloaded := NewPersistentAPI(db).WithApprovalSigner(signer).WithRunnerClient(runner)
+	execute := routeHandler(t, reloaded.Routes(), http.MethodPost, "/api/v1/tasks/:id/execute")
+	rec := httptest.NewRecorder()
+	execute(rec, pathvar.WithVars(httptest.NewRequest(http.MethodPost, "/api/v1/tasks/task-restart/execute", nil), map[string]string{"id": "task-restart"}))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "task-restart:1", runner.req.RequestId)
+	require.Equal(t, signature, runner.req.ApprovalHash)
+	require.Equal(t, expires, runner.req.ExpiresAt)
+	require.Equal(t, nonce, runner.req.Nonce)
+	get := routeHandler(t, reloaded.Routes(), http.MethodGet, "/api/v1/tasks/:id")
+	result := httptest.NewRecorder()
+	get(result, pathvar.WithVars(httptest.NewRequest(http.MethodGet, "/api/v1/tasks/task-restart", nil), map[string]string{"id": "task-restart"}))
+	require.Equal(t, http.StatusOK, result.Code)
+	require.Contains(t, result.Body.String(), "SUCCEEDED")
 }
 
 // Cancelling a task that is mid-execution is refused with a conflict rather than

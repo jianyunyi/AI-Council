@@ -90,7 +90,7 @@ func (s *Service) Approve(ctx context.Context, a Actor, gid, rid string, in Appr
 	if err != nil {
 		return nil, err
 	}
-	wsID, status, err := s.modelWS.ModelWorkspace(ctx, assignee.AIModelID)
+	wsID, status, err := s.modelWS.ModelWorkspace(ctx, assignee.AIModelID, g.OwnerID)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +196,17 @@ func (s *Service) pushDown(ctx context.Context, actorID, gid, rid string) error 
 	}
 	if planHashOf(prop.PlanJSON) != rec.PlanHash {
 		return s.pdFailPermanent(ctx, req, rec, "plan_changed", errPlanMismatch)
+	}
+	g, err := s.repo.GetGroup(ctx, gid)
+	if err != nil {
+		return err
+	}
+	wsID, status, err := s.modelWS.ModelWorkspace(ctx, req.AssigneeAIModelID, g.OwnerID)
+	if err != nil || wsID != rec.ModelWorkspaceID {
+		return s.pdFailPermanent(ctx, req, rec, "assignee_model_gone", errAIModelNotFound)
+	}
+	if status != "ready" {
+		return errWorkspaceNotReady
 	}
 	step := func(fields map[string]any) {
 		_ = s.pd().UpdatePushdown(ctx, rec.ID, fields, s.now())
@@ -435,7 +446,11 @@ func (s *Service) approvalFlags(ctx context.Context, a Actor, me *sqlite.ChatGro
 			}
 		}
 	}
-	if _, status, err := s.modelWS.ModelWorkspace(ctx, rec.AssigneeAIModelID); err == nil && status != "ready" {
+	g, err := s.repo.GetGroup(ctx, rec.GroupID)
+	if err != nil {
+		return false, "workspace_not_ready"
+	}
+	if _, status, err := s.modelWS.ModelWorkspace(ctx, rec.AssigneeAIModelID, g.OwnerID); err != nil || status != "ready" {
 		return false, "workspace_not_ready"
 	}
 	return true, ""

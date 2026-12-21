@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aicouncil/aicouncil/internal/app/aimodel"
 	"github.com/aicouncil/aicouncil/internal/app/group"
 	"github.com/aicouncil/aicouncil/internal/app/wskind"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
@@ -239,8 +240,8 @@ func (b taskBridge) WatchTask(ctx context.Context, taskID string) (<-chan group.
 // and provisioning status of an AI model's private workspace.
 type modelWSLookup struct{ api *API }
 
-func (m modelWSLookup) ModelWorkspace(ctx context.Context, aiModelID string) (string, string, error) {
-	v, err := m.api.aiModels.Get(ctx, aiModelID)
+func (m modelWSLookup) ModelWorkspace(ctx context.Context, aiModelID, ownerID string) (string, string, error) {
+	v, err := m.api.aiModels.Get(ctx, aiModelID, aimodel.OwnerScope(group.AIModelOwnerID(ownerID)))
 	if err != nil {
 		return "", "", err
 	}

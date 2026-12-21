@@ -22,6 +22,17 @@ describe('Provider keys page',()=>{
   expect(await screen.findByText(/••••cret/)).toBeTruthy()
   expect(screen.queryByText('sk-live-super-secret')).toBeNull()
  })
+ it('saves a Magpie profile with its gateway model id and key',async()=>{
+  api.listProviderKeys.mockResolvedValue([])
+  api.createProviderKey.mockResolvedValue({id:'magpie-profile'})
+  render(<Providers/>)
+  fireEvent.change(screen.getByLabelText('厂商'),{target:{value:'magpie'}})
+  expect(screen.getByText(/建议使用 magpie-ai-council/)).toBeTruthy()
+  fireEvent.change(screen.getByLabelText('模型'),{target:{value:'openai/gpt-4o'}})
+  fireEvent.change(screen.getByLabelText('Gateway Key'),{target:{value:'magpie'}})
+  fireEvent.click(screen.getByRole('button',{name:'加密保存 Key'}))
+  await waitFor(()=>expect(api.createProviderKey).toHaveBeenCalledWith({provider:'magpie',model:'openai/gpt-4o',api_key:'magpie'}))
+ })
  it('deletes a saved profile',async()=>{
   api.listProviderKeys.mockResolvedValue([{id:'k1',provider:'deepseek',model:'deepseek-chat',masked_key:'••••7890',has_key:true,created_at:'2026-01-01'}])
   api.deleteProviderKey.mockResolvedValue(undefined)

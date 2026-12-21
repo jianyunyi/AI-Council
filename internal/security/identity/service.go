@@ -78,13 +78,32 @@ func (s *Service) RegisterEmail(ctx context.Context, email, password string) (st
 
 func AssignDefaultMemberRole(tx *gorm.DB, userID string) error {
 	var role sqlite.RoleRecord
-	if err := tx.Where("name = ?", "member").Attrs(sqlite.RoleRecord{ID: "member", Name: "member"}).FirstOrCreate(&role).Error; err != nil {
+	roleName := rbac.SelfServiceMemberRole
+	if err := tx.Where("name = ?", roleName).Attrs(sqlite.RoleRecord{ID: roleName, Name: roleName}).FirstOrCreate(&role).Error; err != nil {
 		return err
 	}
 	// New self-service members may draft and start tasks, but NOT approve or
 	// execute them: approval/execution are privileged and granted explicitly by
-	// an administrator. This preserves separation of duties.
-	for _, name := range []string{"workspace:read", "workspace:write", "provider:read", "provider:write", "task:read", "task:write", "group:create"} {
+	// an administrator. This role has a dedicated identity so a pre-existing
+	// bootstrap/custom role named "member" cannot grant public registrations
+	// administrative permissions.
+	allowed := []string{"workspace:read", "workspace:write", "provider:read", "provider:write", "task:read", "task:write", "group:create"}
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, name := range allowed {
+		allowedSet[name] = struct{}{}
+	}
+	var existing []string
+	if err := tx.Model(&sqlite.PermissionRecord{}).Select("permission_records.name").
+		Joins("JOIN role_permission_records ON role_permission_records.permission_id = permission_records.id").
+		Where("role_permission_records.role_id = ?", role.ID).Pluck("permission_records.name", &existing).Error; err != nil {
+		return err
+	}
+	for _, name := range existing {
+		if _, ok := allowedSet[name]; !ok {
+			return fmt.Errorf("reserved self-service role has unexpected permission %q", name)
+		}
+	}
+	for _, name := range allowed {
 		var permission sqlite.PermissionRecord
 		if err := tx.Where("name = ?", name).First(&permission).Error; err != nil {
 			return err

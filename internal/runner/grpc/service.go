@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aicouncil/aicouncil/internal/approval"
@@ -26,15 +24,20 @@ import (
 
 type Service struct {
 	runnerv1.UnimplementedWorkspaceRunnerServer
-	root           string
-	guard          *pathguard.Guard
-	signer         *approval.Signer
-	db             *gorm.DB
-	executor       *command.Executor
-	idem           *idempotency.Store
-	collector      *runnercontext.Collector
-	newTransaction func() transaction
-	registry       *WorkspaceRegistry
+	root              string
+	guard             *pathguard.Guard
+	signer            *approval.Signer
+	db                *gorm.DB
+	executor          *command.Executor
+	idem              *idempotency.Store
+	collector         *runnercontext.Collector
+	newTransaction    func(*pathguard.Guard) transaction
+	registry          *WorkspaceRegistry
+	trustedSingleUser bool
+	allowCommands     bool
+	instanceLock      *runnerInstanceLock
+	lifecycle         sync.RWMutex
+	closed            bool
 }
 
 type workspaceRuntime struct {
@@ -58,14 +61,34 @@ func NewService(root string) (*Service, error) {
 	return NewServiceWithDB(root, db)
 }
 func NewServiceWithDB(root string, db *gorm.DB) (*Service, error) {
+	instanceLock, err := acquireRunnerInstanceLock(db)
+	if err != nil {
+		return nil, err
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = instanceLock.Close()
+		}
+	}()
 	registry, err := NewWorkspaceRegistry(root, db)
 	if err != nil {
 		return nil, err
 	}
-	guard, err := pathguard.New(root, 16<<20)
+	defer func() {
+		if !ready {
+			_ = registry.Close()
+		}
+	}()
+	guard, err := pathguard.NewFromRoot(registry.handle, registry.root, 16<<20)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if !ready {
+			_ = guard.Close()
+		}
+	}()
 	idem := idempotency.New()
 	if db != nil {
 		idem = idempotency.NewWithDB(db)
@@ -75,55 +98,148 @@ func NewServiceWithDB(root string, db *gorm.DB) (*Service, error) {
 			return nil, err
 		}
 	}
-	return &Service{root: guard.Root(), guard: guard, db: db, executor: command.NewExecutor(guard), idem: idem, collector: runnercontext.NewCollector(runnercontext.Limits{}), newTransaction: func() transaction { return files.NewTransaction(guard) }, registry: registry}, nil
+	ready = true
+	return &Service{root: guard.Root(), guard: guard, db: db, executor: command.NewExecutor(guard), idem: idem, collector: runnercontext.NewCollector(runnercontext.Limits{}), newTransaction: func(g *pathguard.Guard) transaction { return files.NewTransaction(g) }, registry: registry, instanceLock: instanceLock}, nil
+}
+
+// Close releases pinned directory handles and the cross-process instance guard.
+// A process must keep
+// its RunnerService and backing database alive until this method is called.
+func (s *Service) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	err := errors.Join(s.registry.Close(), s.guard.Close())
+	if s.instanceLock == nil {
+		return err
+	}
+	err = errors.Join(err, s.instanceLock.Close())
+	s.instanceLock = nil
+	return err
+}
+
+func (s *Service) beginCall() (func(), error) {
+	s.lifecycle.RLock()
+	if s.closed {
+		s.lifecycle.RUnlock()
+		return nil, status.Error(codes.Unavailable, "Runner is closed")
+	}
+	return s.lifecycle.RUnlock, nil
 }
 
 // WithSigner installs the shared approval signing key. When nil, ExecuteApprovedPlan
 // fails closed: an unsigned deployment must not execute approved plans.
 func (s *Service) WithSigner(signer *approval.Signer) *Service { s.signer = signer; return s }
 
+// WithTrustedSingleUser permits workspace context and patches for trusted local
+// use. File operations use pinned capabilities. Commands remain unconfined:
+// cmd.Dir is a pathname and arbitrary programs can access outside the workspace.
+// This flag is a user-trust exception, not an OS sandbox. Shared mode stays closed.
+func (s *Service) WithTrustedSingleUser(enabled bool) *Service {
+	s.trustedSingleUser = enabled
+	return s
+}
+
+// WithCommandExecutionEnabled opts into arbitrary commands only when trusted
+// local single-user mode is also enabled. Neither option defaults to enabled.
+func (s *Service) WithCommandExecutionEnabled(enabled bool) *Service {
+	s.allowCommands = enabled
+	return s
+}
+
 func (s *Service) RegisterWorkspace(ctx context.Context, req *runnerv1.RegisterWorkspaceRequest) (*runnerv1.RegisterWorkspaceResponse, error) {
+	finish, err := s.beginCall()
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	root, err := s.registry.Register(req.GetWorkspaceId(), req.GetRelativePath())
 	if err != nil {
 		if errors.Is(err, ErrWorkspacePathOutsideRoot) || errors.Is(err, ErrWorkspaceIDRebound) || errors.Is(err, ErrWorkspacePathAlreadyRegistered) {
 			return nil, status.Error(codes.InvalidArgument, "workspace registration rejected")
 		}
-		return nil, status.Error(codes.Internal, "workspace registration failed")
+		return nil, status.Error(codes.Unavailable, "workspace registration temporarily unavailable")
 	}
-	stateRoot, isGit, dirty := workspaceState(ctx, root)
-	resp := &runnerv1.RegisterWorkspaceResponse{Root: stateRoot, IsGit: isGit, Dirty: dirty}
-	resp.DetectedStacks = detectedStacks(root)
-	return resp, nil
-}
-
-func (s *Service) DescribeWorkspace(ctx context.Context, req *runnerv1.DescribeWorkspaceRequest) (*runnerv1.DescribeWorkspaceResponse, error) {
+	if !s.trustedSingleUser {
+		return &runnerv1.RegisterWorkspaceResponse{Root: root, Dirty: true}, nil
+	}
 	runtime, err := s.runtimeForWorkspace(req.GetWorkspaceId())
 	if err != nil {
 		return nil, err
 	}
-	root, isGit, dirty := workspaceState(ctx, runtime.root)
-	resp := &runnerv1.DescribeWorkspaceResponse{Root: root, IsGit: isGit, Dirty: dirty}
-	resp.DetectedStacks = detectedStacks(runtime.root)
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
+	stateRoot, isGit, dirty := workspaceState(ctx, runtime.guard)
+	resp := &runnerv1.RegisterWorkspaceResponse{Root: stateRoot, IsGit: isGit, Dirty: dirty}
+	resp.DetectedStacks = detectedStacks(runtime.guard)
 	return resp, nil
 }
 
-func detectedStacks(root string) []string {
+func (s *Service) DescribeWorkspace(ctx context.Context, req *runnerv1.DescribeWorkspaceRequest) (*runnerv1.DescribeWorkspaceResponse, error) {
+	finish, err := s.beginCall()
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	runtime, err := s.runtimeForWorkspace(req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if !s.trustedSingleUser {
+		return &runnerv1.DescribeWorkspaceResponse{Root: runtime.root, Dirty: true}, nil
+	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
+	root, isGit, dirty := workspaceState(ctx, runtime.guard)
+	resp := &runnerv1.DescribeWorkspaceResponse{Root: root, IsGit: isGit, Dirty: dirty}
+	resp.DetectedStacks = detectedStacks(runtime.guard)
+	return resp, nil
+}
+
+func detectedStacks(guard *pathguard.Guard) []string {
 	var stacks []string
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+	if file, err := guard.OpenRead("go.mod"); err == nil {
+		_ = file.Close()
 		stacks = append(stacks, "go")
 	}
-	if _, err := os.Stat(filepath.Join(root, "package.json")); err == nil {
+	if file, err := guard.OpenRead("package.json"); err == nil {
+		_ = file.Close()
 		stacks = append(stacks, "node")
 	}
 	return stacks
 }
 
 func (s *Service) ReadWorkspaceContext(ctx context.Context, req *runnerv1.ReadWorkspaceContextRequest) (*runnerv1.ReadWorkspaceContextResponse, error) {
+	finish, err := s.beginCall()
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	if !s.trustedSingleUser {
+		return nil, status.Error(codes.FailedPrecondition, "workspace context reads remain disabled in shared mode; --trusted-single-user is a local user-trust exception, not a sandbox")
+	}
 	runtime, err := s.runtimeForWorkspace(req.GetWorkspaceId())
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := runtime.collector.Collect(ctx, runtime.root)
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
+	snapshot, err := runtime.collector.CollectRoot(ctx, runtime.guard.Handle())
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, status.Error(codes.Canceled, err.Error())
@@ -133,7 +249,7 @@ func (s *Service) ReadWorkspaceContext(ctx context.Context, req *runnerv1.ReadWo
 		}
 		return nil, status.Errorf(codes.Internal, "collect workspace context: %v", err)
 	}
-	root, isGit, dirty := workspaceState(ctx, runtime.root)
+	root, isGit, dirty := workspaceState(ctx, runtime.guard)
 	resp := &runnerv1.ReadWorkspaceContextResponse{Root: root, IsGit: isGit, Dirty: dirty}
 	for _, file := range snapshot.Files {
 		resp.Files = append(resp.Files, &runnerv1.WorkspaceFile{Path: file.Path, Content: file.Content})
@@ -141,57 +257,50 @@ func (s *Service) ReadWorkspaceContext(ctx context.Context, req *runnerv1.ReadWo
 	return resp, nil
 }
 
-func workspaceState(ctx context.Context, root string) (string, bool, bool) {
-	isGit, dirty := false, false
-	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
-		isGit = true
-		cmd := exec.CommandContext(ctx, "git", "-C", root, "status", "--porcelain")
-		if out, e := cmd.Output(); e == nil {
-			dirty = len(strings.TrimSpace(string(out))) > 0
-		}
-	}
-	return root, isGit, dirty
+func workspaceState(_ context.Context, guard *pathguard.Guard) (string, bool, bool) {
+	// Even `git status` may execute repository-controlled fsmonitor hooks or
+	// clean/process filters. Registration and context reads must never execute
+	// workspace code. Lstat also avoids following a repository's .git symlink.
+	_, err := guard.Handle().Lstat(".git")
+	isGit := err == nil
+	// The RPC currently has no "unknown" dirty state. Conservatively flag Git
+	// workspaces as dirty instead of claiming a clean tree without a safe check.
+	return guard.Root(), isGit, isGit
 }
 
 func (s *Service) runtimeForWorkspace(id string) (*workspaceRuntime, error) {
-	root, err := s.registry.Resolve(id)
+	guard, err := s.registry.ResolveGuard(id)
 	if err != nil {
 		if errors.Is(err, ErrWorkspaceNotRegistered) {
 			return nil, status.Error(codes.NotFound, "workspace not registered")
 		}
-		return nil, status.Error(codes.PermissionDenied, "workspace path is no longer safe")
+		if errors.Is(err, ErrWorkspacePathOutsideRoot) || errors.Is(err, ErrWorkspacePathAlreadyRegistered) {
+			return nil, status.Error(codes.PermissionDenied, "workspace path is no longer safe")
+		}
+		return nil, status.Error(codes.Unavailable, "workspace registry or filesystem is temporarily unavailable")
 	}
-	if filepath.Clean(root) == filepath.Clean(s.root) {
-		return &workspaceRuntime{root: root, guard: s.guard, executor: s.executor, collector: s.collector, newTransaction: s.newTransaction}, nil
-	}
-	guard, err := pathguard.New(root, 16<<20)
-	if err != nil {
-		return nil, status.Error(codes.PermissionDenied, "workspace path is unavailable")
-	}
-	return &workspaceRuntime{root: root, guard: guard, executor: command.NewExecutor(guard), collector: runnercontext.NewCollector(runnercontext.Limits{}), newTransaction: func() transaction { return files.NewTransaction(guard) }}, nil
+	return &workspaceRuntime{root: guard.Root(), guard: guard, executor: command.NewExecutor(guard), collector: s.collector, newTransaction: func() transaction { return s.newTransaction(guard) }}, nil
 }
 func (s *Service) GetExecution(_ context.Context, req *runnerv1.GetExecutionRequest) (*runnerv1.ExecuteApprovedPlanResponse, error) {
+	finish, err := s.beginCall()
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	if v, ok := s.idem.Get(req.RequestId); ok {
 		return v, nil
 	}
 	return nil, status.Error(codes.NotFound, "execution not found")
 }
 func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.ExecuteApprovedPlanRequest) (*runnerv1.ExecuteApprovedPlanResponse, error) {
-	if req.RequestId == "" {
-		return nil, status.Error(codes.InvalidArgument, "request_id is required")
-	}
-	runtime, err := s.runtimeForWorkspace(req.GetWorkspaceId())
+	finish, err := s.beginCall()
 	if err != nil {
 		return nil, err
 	}
-	if saved, ok := s.idem.Get(req.RequestId); ok {
-		return saved, nil
+	defer finish()
+	if req.GetRequestId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "request_id is required")
 	}
-	release, err := s.idem.Begin(req.RequestId)
-	if err != nil {
-		return nil, status.Error(codes.Aborted, "execution already in progress")
-	}
-	defer release()
 	plan := schema.ExecutionPlan{Version: int(req.PlanVersion), Acceptance: req.Acceptance}
 	if plan.Acceptance == nil {
 		plan.Acceptance = []string{}
@@ -214,23 +323,50 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 	if s.signer == nil {
 		return nil, status.Error(codes.FailedPrecondition, "approval signing key is not configured")
 	}
-	if req.ExpiresAt <= 0 || time.Now().Unix() > req.ExpiresAt {
-		return nil, status.Error(codes.PermissionDenied, "approval expired")
-	}
-	if strings.TrimSpace(req.Nonce) == "" {
-		return nil, status.Error(codes.PermissionDenied, "approval nonce required")
+	if req.ExpiresAt <= 0 || strings.TrimSpace(req.Nonce) == "" {
+		return nil, status.Error(codes.PermissionDenied, "approval expiry and nonce required")
 	}
 	if err := s.signer.Verify(req.ApprovalHash, req.RunId, req.WorkspaceId, int(req.PlanVersion), plan, req.ExpiresAt, req.Nonce); err != nil {
 		return nil, status.Error(codes.PermissionDenied, "approval signature invalid")
 	}
-	// Consume the one-time nonce atomically; a duplicate insert means replay.
-	if s.db != nil {
-		if err := s.db.WithContext(ctx).Create(&sqlite.ApprovalNonceRecord{Nonce: req.Nonce, ConsumedAt: time.Now().UTC()}).Error; err != nil {
-			return nil, status.Error(codes.PermissionDenied, "approval nonce already used")
-		}
+	// Authenticate the exact signed request even when returning an old result.
+	// Expired credentials may retrieve their own saved result, never execute anew.
+	if saved, err := s.idem.GetApproved(req.RequestId, req.ApprovalHash); err != nil {
+		return nil, executionStoreError(err)
+	} else if saved != nil {
+		return saved, nil
 	}
+	if !s.trustedSingleUser && (len(req.Patches) > 0 || len(req.Commands) > 0 || len(req.VerificationCommands) > 0) {
+		return nil, status.Error(codes.FailedPrecondition, "workspace patches and commands remain disabled in shared mode; --trusted-single-user is a local user-trust exception, not a sandbox")
+	}
+	if !(s.trustedSingleUser && s.allowCommands) && (len(req.Commands) > 0 || len(req.VerificationCommands) > 0) {
+		return &runnerv1.ExecuteApprovedPlanResponse{RequestId: req.RequestId, Status: "FAILED", ErrorCode: "command_execution_disabled"}, nil
+	}
+	if time.Now().Unix() > req.ExpiresAt {
+		return nil, status.Error(codes.PermissionDenied, "approval expired")
+	}
+	runtime, err := s.runtimeForWorkspace(req.WorkspaceId)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := acquireWorkspaceExecutionLock(ctx, runtime.guard)
+	if err != nil {
+		return nil, workspaceLockStatus(err)
+	}
+	defer lock.Close()
+	saved, release, err := s.idem.Claim(req.RequestId, req.ApprovalHash, req.Nonce)
+	if err != nil {
+		return nil, executionStoreError(err)
+	}
+	if saved != nil {
+		return saved, nil
+	}
+	defer release()
 	response := &runnerv1.ExecuteApprovedPlanResponse{RequestId: req.RequestId, Status: "SUCCEEDED"}
 	transaction := runtime.newTransaction()
+	if closer, ok := transaction.(interface{ Close() error }); ok {
+		defer closer.Close()
+	}
 	patchesApplied := len(plan.Patches) > 0
 	if patchesApplied {
 		if _, err := transaction.Apply(ctx, plan.Patches); err != nil {
@@ -240,7 +376,9 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 			if errors.As(err, &rollbackErr) {
 				response.ErrorCode = "rollback_failed:patch_failed"
 			}
-			s.idem.Complete(req.RequestId, response)
+			if err := s.idem.Complete(req.RequestId, response); err != nil {
+				return nil, executionStoreError(err)
+			}
 			return response, nil
 		}
 	}
@@ -267,6 +405,32 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 	if runCommands(plan.Commands, "command") {
 		runCommands(plan.VerificationCommands, "verification")
 	}
-	s.idem.Complete(req.RequestId, response)
+	if err := s.idem.Complete(req.RequestId, response); err != nil {
+		return nil, executionStoreError(err)
+	}
 	return response, nil
+}
+
+func executionStoreError(err error) error {
+	switch {
+	case errors.Is(err, idempotency.ErrInProgress):
+		return status.Error(codes.Aborted, "execution already in progress")
+	case errors.Is(err, idempotency.ErrRequestMismatch):
+		return status.Error(codes.PermissionDenied, "request id is bound to another or legacy approval")
+	case errors.Is(err, idempotency.ErrNonceUsed):
+		return status.Error(codes.PermissionDenied, "approval nonce already used")
+	default:
+		return status.Error(codes.Internal, "execution state could not be persisted or read")
+	}
+}
+
+func workspaceLockStatus(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, "workspace operation canceled while waiting for its execution fence")
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, "workspace execution fence deadline exceeded")
+	default:
+		return status.Error(codes.Unavailable, "workspace execution fence is unavailable")
+	}
 }

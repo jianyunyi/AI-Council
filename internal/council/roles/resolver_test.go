@@ -69,6 +69,16 @@ func TestLegacyDefaultMatchesV021Composition(t *testing.T) {
 	}
 }
 
+func TestLegacyDefaultPlacesMagpieAfterExistingProviders(t *testing.T) {
+	profiles := append(testProfiles(), ProfileInfo{ID: "p-magpie", Provider: "magpie", Model: "openai/gpt-4o", HasKey: true})
+	resolved := LegacyDefault(profiles)
+	require.Len(t, resolved.Proposers, 4)
+	require.Equal(t, "openai", resolved.Proposers[0].Provider)
+	require.Equal(t, "deepseek", resolved.Proposers[1].Provider)
+	require.Equal(t, "anthropic", resolved.Proposers[2].Provider)
+	require.Equal(t, "magpie", resolved.Proposers[3].Provider)
+}
+
 func TestResolverPrecedenceWorkspaceOverGlobalOverLegacy(t *testing.T) {
 	ctx := context.Background()
 	db := openRolesDB(t)

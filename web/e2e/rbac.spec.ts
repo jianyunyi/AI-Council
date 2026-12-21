@@ -47,8 +47,7 @@ test('administrator creates a reader role and user, then enforces disablement an
   await signIn(page, admin.subject, admin.password)
   await page.getByRole('link', {name: '用户与权限', exact: true}).click()
   await expect(page).toHaveURL(/\/admin\/users\/?$/)
-
-  // Since 35fc590 the create forms live in dialogs; open the role dialog first.
+  // Since the create forms live in dialogs, open the role dialog first.
   await page.getByRole('button', {name: '＋ 新建角色', exact: true}).click()
   await page.getByLabel('角色名称', {exact: true}).fill(roleName)
   await page.getByRole('checkbox', {name: 'task:read', exact: true}).check()
@@ -66,11 +65,13 @@ test('administrator creates a reader role and user, then enforces disablement an
   await page.getByRole('button', {name: '创建用户', exact: true}).click()
   expect((await userCreated).status()).toBe(201)
   await expect(page.getByRole('row').filter({hasText: subject})).toBeVisible()
-  // The old inline form stayed mounted, so this asserted the cleared password
-  // field directly. Since 35fc590 the dialog clears the password state and
-  // closes on success, so the field being gone is the equivalent guarantee
-  // that no submitted password lingers in the form.
+  // The dialog closes on success, so the submitted password is no longer mounted.
   await expect(page.getByLabel('初始密码', {exact: true})).toHaveCount(0)
+  // Reopening the form must not retain the submitted account or password.
+  await page.getByRole('button', {name: '＋ 新建用户', exact: true}).click()
+  await expect(page.getByLabel('账号', {exact: true})).toHaveValue('')
+  await expect(page.getByLabel('初始密码', {exact: true})).toHaveValue('')
+  await page.getByRole('button', {name: '取消', exact: true}).click()
 
   const userPath = `/api/v1/admin/users/${encodeURIComponent(subject)}`
   const disabled = await page.request.patch(userPath, {data: {disabled: true}})
@@ -102,8 +103,8 @@ test('administrator creates a reader role and user, then enforces disablement an
     expect((await readerPage.request.post('/api/v1/tasks', {data: {}})).status()).toBe(403)
 
     await readerPage.goto('/admin/users')
-    await expect(readerPage.getByRole('button', {name: '创建用户', exact: true})).toHaveCount(0)
-    await expect(readerPage.getByRole('button', {name: '创建角色', exact: true})).toHaveCount(0)
+    await expect(readerPage.getByRole('button', {name: '＋ 新建用户', exact: true})).toHaveCount(0)
+    await expect(readerPage.getByRole('button', {name: '＋ 新建角色', exact: true})).toHaveCount(0)
     await expect(readerPage.getByRole('alert').first()).toBeVisible()
   } finally {
     await readerContext.close()

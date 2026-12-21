@@ -30,9 +30,9 @@ type AIModelInfo struct {
 
 // AIModelDirectory is a read-only view of the P4 AI model registry.
 type AIModelDirectory interface {
-	GetAIModel(ctx context.Context, id string) (AIModelInfo, error)
-	FindAIModelByHandle(ctx context.Context, handle string) (AIModelInfo, error)
-	SearchAIModels(ctx context.Context, prefix string, limit int) ([]AIModelInfo, error) // active only
+	GetAIModel(ctx context.Context, id, ownerID string) (AIModelInfo, error)
+	FindAIModelByHandle(ctx context.Context, handle, ownerID string) (AIModelInfo, error)
+	SearchAIModels(ctx context.Context, prefix string, limit int, ownerID string) ([]AIModelInfo, error) // active only
 }
 
 type UserInfo struct {

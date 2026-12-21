@@ -116,6 +116,12 @@ func TestRuntimeStartsLoopbackServicesWithIsolatedConfiguration(t *testing.T) {
 	if hasFlag(runner.Args, "--token") || hasFlag(council.Args, "--token") || hasFlag(council.Args, "--runner-token") {
 		t.Fatal("tokens must not appear in process arguments")
 	}
+	if hasFlag(runner.Args, "--allow-command-execution") {
+		t.Fatal("desktop must keep Runner command execution disabled by default")
+	}
+	if !hasFlag(runner.Args, "--trusted-single-user") {
+		t.Fatal("desktop must explicitly select trusted local single-user Runner mode")
+	}
 	if token == "provider-secret" {
 		t.Fatal("session token reused a provider secret")
 	}
@@ -154,6 +160,25 @@ func TestRuntimeStartsLoopbackServicesWithIsolatedConfiguration(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(runner.Args, " ")+strings.Join(council.Args, " "), "provider-secret") {
 		t.Fatal("provider secret leaked into process arguments")
+	}
+}
+
+func TestRuntimeExplicitlyOptsIntoRunnerCommandExecution(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default-deny", true: "explicit-opt-in"}[enabled], func(t *testing.T) {
+			runtime := NewRuntime(RuntimeOptions{
+				Config: Config{DataDir: t.TempDir(), LogDir: t.TempDir(), CouncilBinary: "council", RunnerBinary: "runner", AllowCommandExecution: enabled},
+				// Ambient child environment cannot opt in; only desktop Config can.
+				Environment: map[string]string{"AI_COUNCIL_ALLOW_COMMAND_EXECUTION": "1"},
+			})
+			args := runtime.runnerArguments("127.0.0.1:8081", "127.0.0.1:9091")
+			if !hasFlag(args, "--trusted-single-user") {
+				t.Fatalf("desktop Runner trusted local single-user marker missing: %v", args)
+			}
+			if hasFlag(args, "--allow-command-execution") != enabled {
+				t.Fatalf("Runner command execution flag does not match explicit configuration: %v", args)
+			}
+		})
 	}
 }
 

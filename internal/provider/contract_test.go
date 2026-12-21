@@ -10,6 +10,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 	"github.com/aicouncil/aicouncil/internal/provider/anthropic"
 	"github.com/aicouncil/aicouncil/internal/provider/deepseek"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	"github.com/aicouncil/aicouncil/internal/provider/openai"
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +35,9 @@ func TestAdaptersNormalizeResponses(t *testing.T) {
 	}{
 		{"openai", func(base string, c *http.Client) provider.ModelProvider {
 			return openai.New(openai.Config{APIKey: "test", BaseURL: base, Model: "gpt-test", HTTPClient: c})
+		}, `{"id":"resp_1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"ok\":true}"}]}],"usage":{"input_tokens":3,"output_tokens":5}}`},
+		{"magpie", func(base string, c *http.Client) provider.ModelProvider {
+			return magpie.New(magpie.Config{APIKey: "test", BaseURL: base, Model: "openai/gpt-test", HTTPClient: c})
 		}, `{"id":"resp_1","output":[{"type":"message","content":[{"type":"output_text","text":"{\"ok\":true}"}]}],"usage":{"input_tokens":3,"output_tokens":5}}`},
 		{"anthropic", func(base string, c *http.Client) provider.ModelProvider {
 			return anthropic.New(anthropic.Config{APIKey: "test", BaseURL: base, Model: "claude-test", HTTPClient: c})
@@ -67,6 +71,9 @@ func TestAdaptersNormalizeRateLimitErrors(t *testing.T) {
 	}{
 		{"openai", func(base string, c *http.Client) provider.ModelProvider {
 			return openai.New(openai.Config{APIKey: "test", BaseURL: base, HTTPClient: c})
+		}},
+		{"magpie", func(base string, c *http.Client) provider.ModelProvider {
+			return magpie.New(magpie.Config{APIKey: "test", BaseURL: base, HTTPClient: c})
 		}},
 		{"anthropic", func(base string, c *http.Client) provider.ModelProvider {
 			return anthropic.New(anthropic.Config{APIKey: "test", BaseURL: base, HTTPClient: c})

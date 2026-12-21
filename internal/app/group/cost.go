@@ -142,7 +142,7 @@ func (s *Service) GroupCosts(ctx context.Context, a Actor, gid string, in CostWi
 		line := CostLine{Key: r.K1, Detail: r.K2, CostFigures: figuresOf(r)}
 		if r.K1 == "" { // C3: red-team seats carry no ai_model_id
 			line.Key, line.Label, line.Detail = "model:"+r.K2, r.K2, "红队席位"
-		} else if info, merr := s.models.GetAIModel(ctx, r.K1); merr == nil {
+		} else if info, merr := s.models.GetAIModel(ctx, r.K1, g.OwnerID); merr == nil {
 			line.Label = "@" + info.Handle
 		} else if errors.Is(merr, ErrDirectoryNotFound) {
 			line.Label = r.K2

@@ -27,6 +27,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 	"github.com/aicouncil/aicouncil/internal/provider/anthropic"
 	"github.com/aicouncil/aicouncil/internal/provider/deepseek"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	"github.com/aicouncil/aicouncil/internal/provider/openai"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	identitysvc "github.com/aicouncil/aicouncil/internal/security/identity"
@@ -78,6 +79,11 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	instanceLock, err := storage.AcquireInstanceLock(*dbPath)
+	if err != nil {
+		panic(err)
+	}
+	defer instanceLock.Close()
 	db, err := storage.Open(*dbPath)
 	if err != nil {
 		panic(err)
@@ -89,7 +95,8 @@ func main() {
 	if err := migrateLegacyOwnership(context.Background(), db, auth.BootstrapSubject); err != nil {
 		panic(err)
 	}
-	api := transport.NewPersistentAPI(db)
+	magpieBaseURL := envOr("MAGPIE_BASE_URL", magpie.DefaultBaseURL)
+	api := transport.NewPersistentAPI(db).WithMagpieBaseURL(magpieBaseURL)
 	// Pin the artifact root beside the database (same data volume) so verification
 	// artifacts survive container recreation and the backup tool can find them.
 	// Default: <dir of --db>/artifacts. Override with AICOUNCIL_ARTIFACT_ROOT.
@@ -213,6 +220,8 @@ func main() {
 					return provider.WithCostMeter(deepseek.New(deepseek.Config{APIKey: secret, Model: slot.Model}), api.Metrics()), nil
 				case "anthropic":
 					return provider.WithCostMeter(anthropic.New(anthropic.Config{APIKey: secret, Model: slot.Model}), api.Metrics()), nil
+				case "magpie":
+					return provider.WithCostMeter(magpie.New(magpie.Config{APIKey: secret, BaseURL: magpieBaseURL, Model: slot.Model}), api.Metrics()), nil
 				}
 				return nil, fmt.Errorf("unsupported provider %q", slot.Provider)
 			})
@@ -245,7 +254,7 @@ func main() {
 			}
 			return nil
 		})
-		if err := migrateRunnerWorkspaces(context.Background(), db, runnerv1.NewWorkspaceRunnerClient(runnerConn), envOr("RUNNER_WORKSPACE_ROOT", "/workspace")); err != nil {
+		if err := migrateRunnerWorkspaces(context.Background(), db, runnerv1.NewWorkspaceRunnerClient(runnerConn), envOr("RUNNER_WORKSPACE_ROOT", "/workspace"), rbacService != nil); err != nil {
 			panic(err)
 		}
 	}
@@ -292,7 +301,7 @@ type workspaceRegistrationClient interface {
 	RegisterWorkspace(context.Context, *runnerv1.RegisterWorkspaceRequest, ...grpc.CallOption) (*runnerv1.RegisterWorkspaceResponse, error)
 }
 
-func migrateRunnerWorkspaces(ctx context.Context, db *gorm.DB, runner workspaceRegistrationClient, runnerRoot string) error {
+func migrateRunnerWorkspaces(ctx context.Context, db *gorm.DB, runner workspaceRegistrationClient, runnerRoot string, enforceOwnerNamespace bool) error {
 	var records []storage.WorkspaceRecord
 	if err := db.WithContext(ctx).Order("id").Find(&records).Error; err != nil {
 		return err
@@ -301,9 +310,15 @@ func migrateRunnerWorkspaces(ctx context.Context, db *gorm.DB, runner workspaceR
 	if err != nil {
 		return err
 	}
+	// Match Runner's canonical root so persisted CanonicalRoot values remain
+	// comparable when RUNNER_WORKSPACE_ROOT is configured through a symlink.
+	if resolvedRoot, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
+		root = resolvedRoot
+	}
 	type migration struct {
-		record   storage.WorkspaceRecord
-		relative string
+		record                storage.WorkspaceRecord
+		relative              string
+		requireOwnerNamespace bool
 	}
 	migrations := make([]migration, 0, len(records))
 	for _, record := range records {
@@ -323,16 +338,41 @@ func migrateRunnerWorkspaces(ctx context.Context, db *gorm.DB, runner workspaceR
 		if strings.TrimSpace(relative) == "" || strings.HasPrefix(relative, "/") || filepath.IsAbs(relative) || filepath.VolumeName(relative) != "" || strings.Contains(relative, `\`) || strings.Contains(relative, ":") || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("workspace %q has an unsafe Runner path", record.ID)
 		}
-		migrations = append(migrations, migration{record: record, relative: relative})
+		requireOwnerNamespace := enforceOwnerNamespace && (record.Kind == "" || record.Kind == "standard")
+		if requireOwnerNamespace {
+			if !transport.IsUserWorkspaceRunnerPath(record.OwnerUserID, filepath.ToSlash(clean)) {
+				return fmt.Errorf("workspace %q Runner path does not match its owner namespace", record.ID)
+			}
+			if record.CanonicalRoot != "" {
+				canonicalRelative, relErr := filepath.Rel(root, record.CanonicalRoot)
+				if relErr != nil {
+					return fmt.Errorf("workspace %q canonical root cannot be resolved beneath Runner root: %w", record.ID, relErr)
+				}
+				canonicalClean := filepath.Clean(canonicalRelative)
+				if canonicalClean == ".." || strings.HasPrefix(canonicalClean, ".."+string(filepath.Separator)) || filepath.IsAbs(canonicalRelative) {
+					return fmt.Errorf("workspace %q canonical root is outside Runner root", record.ID)
+				}
+				if filepath.ToSlash(canonicalClean) != filepath.ToSlash(clean) {
+					return fmt.Errorf("workspace %q canonical root does not match Runner path", record.ID)
+				}
+			}
+			relative = filepath.ToSlash(clean)
+		}
+		migrations = append(migrations, migration{record: record, relative: relative, requireOwnerNamespace: requireOwnerNamespace})
 	}
 	for _, item := range migrations {
 		record, relative := item.record, item.relative
 		registered, registerErr := runner.RegisterWorkspace(ctx, &runnerv1.RegisterWorkspaceRequest{WorkspaceId: record.ID, RelativePath: relative})
 		if registerErr != nil || registered == nil {
-			// A missing directory, an ID rebind, or a transient Runner error must
-			// not crash-loop Council on startup. Skip this one workspace and keep
-			// going: Runner will report it NotFound (fail-closed) until the user
-			// re-registers it. Data-unsafe records were already rejected above.
+			if item.requireOwnerNamespace {
+				if registerErr != nil {
+					return fmt.Errorf("restore RBAC workspace %q: %w", record.ID, registerErr)
+				}
+				return fmt.Errorf("restore RBAC workspace %q: Runner returned no response", record.ID)
+			}
+			// In legacy single-user mode and for internal workspaces, a missing
+			// directory or transient Runner error leaves this workspace unavailable
+			// without preventing Council from starting.
 			reason := "no response"
 			if registerErr != nil {
 				reason = registerErr.Error()
@@ -340,6 +380,16 @@ func migrateRunnerWorkspaces(ctx context.Context, db *gorm.DB, runner workspaceR
 			slog.Warn("skipping unresolved workspace during startup migration",
 				"workspace_id", record.ID, "reason", reason)
 			continue
+		}
+		if strings.TrimSpace(registered.Root) == "" {
+			return fmt.Errorf("workspace %q registration returned an empty Runner root", record.ID)
+		}
+		expectedRoot := filepath.Join(root, filepath.FromSlash(relative))
+		if filepath.Clean(registered.Root) != filepath.Clean(expectedRoot) {
+			return fmt.Errorf("workspace %q registration returned a different canonical Runner root", record.ID)
+		}
+		if record.CanonicalRoot != "" && filepath.Clean(registered.Root) != filepath.Clean(record.CanonicalRoot) {
+			return fmt.Errorf("workspace %q registration returned a different canonical Runner root", record.ID)
 		}
 		if err := db.WithContext(ctx).Model(&storage.WorkspaceRecord{}).Where("id = ?", record.ID).Updates(map[string]any{
 			"runner_path": relative, "canonical_root": registered.Root, "is_git": registered.IsGit, "dirty": registered.Dirty,
@@ -388,6 +438,9 @@ func configuredWorkflow(collector *metrics.Metrics) *councilengine.Workflow {
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		credentials["anthropic"] = modelCredential{Key: key, Model: envOr("ANTHROPIC_MODEL", "claude-3-5-sonnet")}
 	}
+	if key, model := os.Getenv("MAGPIE_API_KEY"), strings.TrimSpace(os.Getenv("MAGPIE_MODEL")); key != "" && model != "" {
+		credentials["magpie"] = modelCredential{Key: key, Model: model}
+	}
 	return configuredWorkflowFor(credentials, collector)
 }
 
@@ -399,7 +452,7 @@ type modelCredential struct {
 func configuredWorkflowFor(credentials map[string]modelCredential, collector *metrics.Metrics) *councilengine.Workflow {
 	items := make([]provider.ModelProvider, 0, len(credentials))
 	seats := make([]councilengine.Seat, 0, len(credentials))
-	for _, name := range []string{"openai", "deepseek", "anthropic"} {
+	for _, name := range []string{"openai", "deepseek", "anthropic", "magpie"} {
 		credential, ok := credentials[name]
 		if !ok || credential.Key == "" || credential.Model == "" {
 			continue
@@ -412,6 +465,8 @@ func configuredWorkflowFor(credentials map[string]modelCredential, collector *me
 			items = append(items, provider.WithCostMeter(deepseek.New(deepseek.Config{APIKey: credential.Key, Model: model}), collector))
 		case "anthropic":
 			items = append(items, provider.WithCostMeter(anthropic.New(anthropic.Config{APIKey: credential.Key, Model: model}), collector))
+		case "magpie":
+			items = append(items, provider.WithCostMeter(magpie.New(magpie.Config{APIKey: credential.Key, BaseURL: envOr("MAGPIE_BASE_URL", magpie.DefaultBaseURL), Model: model}), collector))
 		}
 		seats = append(seats, councilengine.Seat{ID: name, Provider: name, Model: model, Role: "proposer"})
 	}

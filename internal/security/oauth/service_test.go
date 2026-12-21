@@ -45,7 +45,8 @@ func TestStartAndCompleteGitHubOAuthCreatesVerifiedMember(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, result.AccessToken)
 	require.Equal(t, "member@example.com", result.Identity.Subject)
-	require.Contains(t, result.Identity.Roles, "member")
+	require.Contains(t, result.Identity.Roles, rbac.SelfServiceMemberRole)
+	require.NotContains(t, result.Identity.Roles, "member")
 	_, err = svc.Complete(context.Background(), "github", "authorization-code", flow.State, flow.Verifier, flow.Nonce, time.Hour)
 	require.ErrorIs(t, err, ErrInvalidFlow)
 }

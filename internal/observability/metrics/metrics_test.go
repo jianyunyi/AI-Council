@@ -17,6 +17,7 @@ func TestHandlerExposesBoundedOperationalAndBusinessMetrics(t *testing.T) {
 	m.RecordRateLimited()
 	m.RecordProviderCall("openai", false, 2, 0)
 	m.RecordProviderCall("openai", true, 0, 1200)
+	m.RecordProviderCall("magpie", true, 0, 0)
 	m.RecordProviderCall("arbitrary-user-value", true, 0, 10)
 	m.TasksCreated.Add(1)
 	m.CouncilRuns.Add(1)
@@ -35,11 +36,12 @@ func TestHandlerExposesBoundedOperationalAndBusinessMetrics(t *testing.T) {
 		`aicouncil_auth_failures_total 1`,
 		`aicouncil_permission_denials_total 1`,
 		`aicouncil_rate_limited_total 1`,
-		`aicouncil_provider_calls_total 3`,
+		"aicouncil_provider_calls_total 4",
 		`aicouncil_provider_errors_total 1`,
 		`aicouncil_provider_retries_total 2`,
 		`aicouncil_provider_estimated_cost_micros_total 1210`,
 		`aicouncil_provider_calls_by_provider_total{provider="openai"} 2`,
+		`aicouncil_provider_calls_by_provider_total{provider="magpie"} 1`,
 		`aicouncil_provider_calls_by_provider_total{provider="other"} 1`,
 		`aicouncil_tasks_created_total 1`,
 		`aicouncil_council_runs_total 1`,

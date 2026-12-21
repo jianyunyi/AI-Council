@@ -32,6 +32,8 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file for gRPC (hot reloaded)")
 	tlsKey := flag.String("tls-key", "", "TLS private key file for gRPC (hot reloaded)")
 	insecureDev := flag.Bool("insecure-dev", false, "DANGER: run gRPC with no token (local development only)")
+	trustedSingleUser := flag.Bool("trusted-single-user", false, "DANGER: enable workspace file access for trusted local single-user use; a user-trust exception, not a sandbox")
+	allowCommandExecution := flag.Bool("allow-command-execution", false, "DANGER: allow arbitrary command and verification execution; also requires --trusted-single-user")
 	flag.Parse()
 	if *token == "" {
 		*token = os.Getenv("RUNNER_TOKEN")
@@ -58,6 +60,12 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	defer func() {
+		if err := rpcService.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "release Runner database lock: %v\n", err)
+		}
+	}()
+	rpcService = rpcService.WithTrustedSingleUser(*trustedSingleUser).WithCommandExecutionEnabled(*allowCommandExecution)
 	if rawKey := os.Getenv("AICOUNCIL_APPROVAL_SIGNING_KEY"); rawKey != "" {
 		key, decodeErr := hex.DecodeString(rawKey)
 		if decodeErr != nil || len(key) != 32 {

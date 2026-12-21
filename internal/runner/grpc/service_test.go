@@ -13,6 +13,7 @@ import (
 	"github.com/aicouncil/aicouncil/internal/approval"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/runner/files"
+	"github.com/aicouncil/aicouncil/internal/runner/pathguard"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	"github.com/aicouncil/aicouncil/internal/storage/sqlite"
 	"github.com/stretchr/testify/require"
@@ -31,7 +32,7 @@ func newRegisteredService(t *testing.T, root string, ids ...string) *Service {
 		_, err := svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: rel})
 		require.NoError(t, err)
 	}
-	return svc
+	return svc.WithTrustedSingleUser(true).WithCommandExecutionEnabled(true)
 }
 
 // Rejecting "." keeps a single caller from claiming the entire shared root.
@@ -40,6 +41,20 @@ func TestRegisterRejectsWorkspaceRoot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: "root", RelativePath: "."})
 	require.Error(t, err)
+}
+
+func TestRegisterWorkspaceMapsDatabaseFailureToUnavailable(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "workspace"), 0o700))
+	svc, err := NewService(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = svc.Close() })
+	pool, err := svc.registry.db.DB()
+	require.NoError(t, err)
+	require.NoError(t, pool.Close())
+
+	_, err = svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: "workspace", RelativePath: "workspace"})
+	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
 func testApprovalSigner(t *testing.T) *approval.Signer {
@@ -103,6 +118,7 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 	defer pool.Close()
 	svc, err := NewServiceWithDB(filepath.Join(base), db)
 	require.NoError(t, err)
+	svc.WithTrustedSingleUser(true)
 	for id, path := range map[string]string{"ws-first": "first", "ws-second": "second"} {
 		_, err := svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: path})
 		require.NoError(t, err)
@@ -118,6 +134,7 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 	_, err = svc.DescribeWorkspace(context.Background(), &runnerv1.DescribeWorkspaceRequest{WorkspaceId: "unknown"})
 	require.Equal(t, codes.NotFound, status.Code(err))
 
+	require.NoError(t, svc.Close())
 	svc, err = NewServiceWithDB(base, db)
 	require.NoError(t, err)
 	registered, err := svc.DescribeWorkspace(context.Background(), &runnerv1.DescribeWorkspaceRequest{WorkspaceId: "ws-first"})
@@ -127,9 +144,13 @@ func TestRegisteredWorkspaceIDsResolveToIsolatedRootsAndPersist(t *testing.T) {
 
 func TestRunnerRejectsUnknownWorkspaceForContextAndExecution(t *testing.T) {
 	svc := newRegisteredService(t, t.TempDir(), "known")
+	signer := testApprovalSigner(t)
+	svc.WithSigner(signer)
 	_, err := svc.ReadWorkspaceContext(context.Background(), &runnerv1.ReadWorkspaceContextRequest{WorkspaceId: "unknown"})
 	require.Equal(t, codes.NotFound, status.Code(err))
-	_, err = svc.ExecuteApprovedPlan(context.Background(), &runnerv1.ExecuteApprovedPlanRequest{RequestId: "unknown-run", RunId: "run", WorkspaceId: "unknown"})
+	req := &runnerv1.ExecuteApprovedPlanRequest{RequestId: "unknown-run", RunId: "run", WorkspaceId: "unknown"}
+	signExecuteRequest(t, signer, req, schema.ExecutionPlan{})
+	_, err = svc.ExecuteApprovedPlan(context.Background(), req)
 	require.Equal(t, codes.NotFound, status.Code(err))
 }
 
@@ -195,12 +216,8 @@ func TestExecuteApprovedPlanReportsRollbackFailure(t *testing.T) {
 	root := t.TempDir()
 	root, err := filepath.EvalSymlinks(root)
 	require.NoError(t, err)
-	svc := newRegisteredService(t, root)
-	// Legacy binding: workspaces registered before the "." ban could point at
-	// the runner root itself. Such records still resolve, and the shared
-	// runtime (with its injectable transaction factory) serves them.
-	require.NoError(t, svc.registry.db.Create(&sqlite.RunnerWorkspaceRecord{WorkspaceID: "ws-rollback-failure", CanonicalRoot: root, CreatedAt: time.Now()}).Error)
-	svc.newTransaction = func() transaction { return restoreFailingTransaction{} }
+	svc := newRegisteredService(t, root, "ws-rollback-failure")
+	svc.newTransaction = func(*pathguard.Guard) transaction { return restoreFailingTransaction{} }
 	signer := testApprovalSigner(t)
 	svc = svc.WithSigner(signer)
 
@@ -301,6 +318,7 @@ func TestReadWorkspaceContextMapsExpiredContextToDeadlineExceeded(t *testing.T) 
 	_, err := svc.ReadWorkspaceContext(ctx, &runnerv1.ReadWorkspaceContextRequest{WorkspaceId: "ws-deadline"})
 	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }
+
 // A signed, approved plan executes once; replaying the same nonce with a new
 // request_id is rejected as a consumed approval.
 func TestExecuteApprovedPlanRejectsReplayedNonce(t *testing.T) {
@@ -313,6 +331,7 @@ func TestExecuteApprovedPlanRejectsReplayedNonce(t *testing.T) {
 	t.Cleanup(func() { _ = pool.Close() })
 	svc, err := NewServiceWithDB(root, db)
 	require.NoError(t, err)
+	svc.WithTrustedSingleUser(true)
 	key := make([]byte, 32)
 	signer, err := approval.NewSigner(key)
 	require.NoError(t, err)
@@ -343,4 +362,63 @@ func TestExecuteApprovedPlanFailsClosedWithoutSigner(t *testing.T) {
 	svc := newRegisteredService(t, root, "ws")
 	_, err := svc.ExecuteApprovedPlan(context.Background(), &runnerv1.ExecuteApprovedPlanRequest{RequestId: "r", RunId: "run", WorkspaceId: "ws", PlanVersion: 1, ApprovalHash: "x", ExpiresAt: time.Now().Add(time.Minute).Unix(), Nonce: "n"})
 	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func TestRuntimeForWorkspaceMapsDatabaseFailureToUnavailable(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "ws"), 0o700))
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "runner.db"))
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	svc, err := NewServiceWithDB(root, db)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = svc.Close() })
+	_, err = svc.RegisterWorkspace(context.Background(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: "ws", RelativePath: "ws"})
+	require.NoError(t, err)
+	require.NoError(t, pool.Close())
+	_, err = svc.runtimeForWorkspace("ws")
+	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestExecuteApprovedPlanWaitsForWorkspaceLockAndMapsContextErrors(t *testing.T) {
+	root := t.TempDir()
+	svc := newRegisteredService(t, root, "ws")
+	t.Cleanup(func() { _ = svc.Close() })
+	signer := testApprovalSigner(t)
+	svc = svc.WithSigner(signer)
+	path := filepath.Join(root, "ws", "main.go")
+	require.NoError(t, os.WriteFile(path, []byte("old\n"), 0o600))
+	h := sha256.Sum256([]byte("old\n"))
+	plan := schema.ExecutionPlan{Version: 1, Patches: []schema.Patch{{Path: "main.go", UnifiedDiff: "@@ -1 +1 @@\n-old\n+new\n", BeforeHash: hex.EncodeToString(h[:])}}}
+	req := &runnerv1.ExecuteApprovedPlanRequest{
+		RequestId: "lock-wait-1", RunId: "run-1", WorkspaceId: "ws", PlanVersion: 1,
+		Patches: []*runnerv1.ApprovedPatch{{Path: "main.go", UnifiedDiff: plan.Patches[0].UnifiedDiff, BeforeHash: plan.Patches[0].BeforeHash}},
+	}
+	signExecuteRequest(t, signer, req, plan)
+	runtime, err := svc.runtimeForWorkspace("ws")
+	require.NoError(t, err)
+	held, err := acquireWorkspaceExecutionLock(context.Background(), runtime.guard)
+	require.NoError(t, err)
+
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelDeadline()
+	_, err = svc.ExecuteApprovedPlan(deadlineCtx, req)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "old\n", string(got), "the plan must not run while another instance owns the fence")
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = svc.ExecuteApprovedPlan(canceledCtx, req)
+	require.Equal(t, codes.Canceled, status.Code(err))
+	require.NoError(t, held.Close())
+
+	response, err := svc.ExecuteApprovedPlan(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "SUCCEEDED", response.Status)
+	got, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new\n", string(got))
 }

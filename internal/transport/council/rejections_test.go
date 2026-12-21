@@ -151,7 +151,7 @@ func TestRejectAtomicityOnStorageFailure(t *testing.T) {
 	require.NoError(t, db.Create(&storage.ApprovalRecord{ID: "approval-1", RunID: "task-1", PlanVersion: 1, SnapshotHash: "h", Decision: "approved", Actor: "user", CreatedAt: time.Now().UTC()}).Error)
 	repo := storage.NewRejectionRepository(db)
 	record := storage.TaskRejectionRecord{ID: "rej-fixed", TaskID: "task-1", RunID: "task-1", PlanVersion: 1, RejectedBy: "user", Category: "other", Reason: "first", Source: "task", CreatedAt: time.Now().UTC()}
-	_, err = repo.RejectAtomically(ctx, record, "CANCELLED", map[string]any{"rejection_id": "rej-fixed"})
+	_, err = repo.RejectAtomically(ctx, record, "CANCELLED", map[string]any{"rejection_id": "rej-fixed"}, 0)
 	require.NoError(t, err)
 
 	// A second rejection reusing the same ID must fail and roll back: the
@@ -159,7 +159,7 @@ func TestRejectAtomicityOnStorageFailure(t *testing.T) {
 	// state change lands from the failed transaction.
 	dupe := record
 	dupe.Reason = "second"
-	_, err = repo.RejectAtomically(ctx, dupe, "CANCELLED", map[string]any{"rejection_id": "rej-fixed"})
+	_, err = repo.RejectAtomically(ctx, dupe, "CANCELLED", map[string]any{"rejection_id": "rej-fixed"}, 1)
 	require.Error(t, err)
 	rows, err := repo.ListByTask(ctx, "task-1", 10)
 	require.NoError(t, err)

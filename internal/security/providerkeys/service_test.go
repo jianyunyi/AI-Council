@@ -21,6 +21,10 @@ func TestProviderKeysAreEncryptedMaskedAndOwnerScoped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "••••cret", profile.MaskedKey)
 	require.NotContains(t, profile.MaskedKey, "super-secret")
+	magpieProfile, err := service.Create(context.Background(), "user-a", "magpie", "openai/gpt-test", "gateway-key")
+	require.NoError(t, err)
+	require.Equal(t, "magpie", magpieProfile.Provider)
+	require.Equal(t, "openai/gpt-test", magpieProfile.Model)
 	var stored sqlite.ProviderProfileRecord
 	require.NoError(t, db.First(&stored, "id = ?", profile.ID).Error)
 	require.NotContains(t, string(stored.APIKeyCiphertext), "sk-live-super-secret")

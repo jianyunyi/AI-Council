@@ -274,6 +274,33 @@ func TestProviderKeyRoutesRequireProviderPermissions(t *testing.T) {
 	}
 }
 
+func TestAIModelRoutesReachFineGrainedHandlersOnly(t *testing.T) {
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/ai-models"},
+		{http.MethodPost, "/api/v1/ai-models"},
+		{http.MethodGet, "/api/v1/ai-models/model_1"},
+		{http.MethodPatch, "/api/v1/ai-models/model_1"},
+		{http.MethodDelete, "/api/v1/ai-models/model_1"},
+		{http.MethodGet, "/api/v1/ai-models/model_1/workspace"},
+		{http.MethodPost, "/api/v1/ai-models/model_1/workspace/retry"},
+	} {
+		got, ok := rbacRoutePermission(tc.method, tc.path)
+		require.True(t, ok, tc.method+" "+tc.path)
+		require.Empty(t, got, "fine-grained permission checks belong to the model handlers")
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/api/v1/ai-models"},
+		{http.MethodPost, "/api/v1/ai-models/model_1"},
+		{http.MethodGet, "/api/v1/ai-models/model_1/workspace/retry"},
+		{http.MethodPost, "/api/v1/ai-models/model_1/workspace"},
+		{http.MethodGet, "/api/v1/ai-models/model_1/extra"},
+	} {
+		if _, ok := rbacRoutePermission(tc.method, tc.path); ok {
+			t.Fatalf("unexpected permission mapping for %s %s", tc.method, tc.path)
+		}
+	}
+}
+
 func TestWorkspaceShareRoutesRequireExactMethodsAndPaths(t *testing.T) {
 	for _, tc := range []struct{ method, path, want string }{
 		{http.MethodGet, "/api/v1/workspaces/ws/shares", "workspace:read"},

@@ -3,11 +3,13 @@ package council
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	councilengine "github.com/aicouncil/aicouncil/internal/council"
 	"github.com/aicouncil/aicouncil/internal/council/schema"
 	"github.com/aicouncil/aicouncil/internal/observability/metrics"
+	"github.com/aicouncil/aicouncil/internal/provider/magpie"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	providerkeysvc "github.com/aicouncil/aicouncil/internal/security/providerkeys"
 	workspaceaccess "github.com/aicouncil/aicouncil/internal/security/workspaceaccess"
@@ -34,27 +37,28 @@ import (
 )
 
 type API struct {
-	mu              sync.Mutex
-	tasks           map[string]*task
+	mu               sync.Mutex
+	tasks            map[string]*task
 	taskExternalKeys map[string]string // P8: push-down idempotency key -> task ID
-	rejections      map[string][]sqlite.TaskRejectionRecord
-	nextID          int64
-	workspaces      map[string]workspace
-	db              *gorm.DB
-	eventRepo       *sqlite.EventRepository
-	approvalRepo    *sqlite.ApprovalRepository
-	artifactRepo    *sqlite.ArtifactRepository
-	runnerClient    runClient
-	council         appTask.CouncilPort
-	councilFactory  func(context.Context, string, string) (appTask.CouncilPort, error)
-	councilRoles    *sqlite.CouncilRolesRepository
-	aiModels        *aimodel.Service
-	groups          *group.Service
-	providerKeys    *providerkeysvc.Service
-	signer          *approval.Signer
-	workspaceAccess *workspaceaccess.Service
-	metrics         *metrics.Metrics
-	readinessChecks []func(context.Context) error
+	rejections       map[string][]sqlite.TaskRejectionRecord
+	nextID           int64
+	workspaces       map[string]workspace
+	db               *gorm.DB
+	eventRepo        *sqlite.EventRepository
+	approvalRepo     *sqlite.ApprovalRepository
+	artifactRepo     *sqlite.ArtifactRepository
+	runnerClient     runClient
+	council          appTask.CouncilPort
+	councilFactory   func(context.Context, string, string) (appTask.CouncilPort, error)
+	councilRoles     *sqlite.CouncilRolesRepository
+	aiModels         *aimodel.Service
+	groups           *group.Service
+	providerKeys     *providerkeysvc.Service
+	magpieBaseURL    string
+	signer           *approval.Signer
+	workspaceAccess  *workspaceaccess.Service
+	metrics          *metrics.Metrics
+	readinessChecks  []func(context.Context) error
 }
 type runClient interface {
 	ExecuteApprovedPlan(context.Context, *runnerv1.ExecuteApprovedPlanRequest, ...grpc.CallOption) (*runnerv1.ExecuteApprovedPlanResponse, error)
@@ -80,6 +84,7 @@ type workspace struct {
 	RunnerPath  string `json:"-"`
 }
 type task struct {
+	RowVersion             uint64                                `json:"-"`
 	ID                     string                                `json:"id"`
 	State                  string                                `json:"state"`
 	WorkspaceID            string                                `json:"workspace_id"`
@@ -135,7 +140,7 @@ type approvalRequest struct {
 }
 
 func NewAPI() *API {
-	return &API{tasks: map[string]*task{}, taskExternalKeys: map[string]string{}, rejections: map[string][]sqlite.TaskRejectionRecord{}, workspaces: map[string]workspace{}, metrics: metrics.New()}
+	return &API{tasks: map[string]*task{}, taskExternalKeys: map[string]string{}, rejections: map[string][]sqlite.TaskRejectionRecord{}, workspaces: map[string]workspace{}, metrics: metrics.New(), magpieBaseURL: magpie.DefaultBaseURL}
 }
 func NewPersistentAPI(db *gorm.DB) *API {
 	a := NewAPI()
@@ -171,28 +176,9 @@ func NewPersistentAPI(db *gorm.DB) *API {
 		a.workspaces[r.ID] = workspace{ID: r.ID, Root: r.CanonicalRoot, IsGit: r.IsGit, Dirty: r.Dirty, Kind: wskind.Normalize(r.Kind), OwnerUserID: r.OwnerUserID, RunnerPath: r.RunnerPath}
 	}
 	for _, r := range rows {
-		var acceptance []string
-		_ = json.Unmarshal(r.AcceptanceJSON, &acceptance)
-		state := r.State
-		if state == "" {
-			state = "DRAFT"
-		}
-		var plan schema.ExecutionPlan
-		_ = json.Unmarshal(r.PlanJSON, &plan)
-		var verification runnerv1.ExecuteApprovedPlanResponse
-		_ = json.Unmarshal(r.VerificationJSON, &verification)
-		var v *runnerv1.ExecuteApprovedPlanResponse
-		if verification.RequestId != "" {
-			v = &verification
-		}
-		verificationArtifactID := ""
-		if v != nil {
-			verificationArtifactID = verificationArtifactIDFor(r.ID, r.PlanVersion)
-		}
-		loaded := &task{ID: r.ID, State: state, WorkspaceID: r.WorkspaceID, Title: r.Title, CreatedBy: createdByOf(r), Origin: originOf(r), Requirement: r.Requirement, Acceptance: acceptance, PlanVersion: r.PlanVersion, ApprovalHash: r.ApprovalHash, Approved: r.ApprovalGranted, Plan: plan, Verification: v, VerificationArtifactID: verificationArtifactID, OwnerUserID: r.OwnerUserID, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, GroupRequirementID: r.GroupRequirementID}
-		if r.ExternalKey != nil && *r.ExternalKey != "" {
-			loaded.ExternalKey = *r.ExternalKey
-			a.taskExternalKeys[*r.ExternalKey] = r.ID
+		loaded := taskFromRecord(r)
+		if loaded.ExternalKey != "" {
+			a.taskExternalKeys[loaded.ExternalKey] = r.ID
 		}
 		a.tasks[r.ID] = loaded
 	}
@@ -236,6 +222,15 @@ func (a *API) WithCouncilRoles(repo *sqlite.CouncilRolesRepository) *API {
 }
 func (a *API) WithProviderKeys(service *providerkeysvc.Service) *API {
 	a.providerKeys = service
+	return a
+}
+
+// WithMagpieBaseURL installs the server-controlled Magpie Gateway endpoint.
+// Provider profiles may supply a gateway key, but never an arbitrary URL.
+func (a *API) WithMagpieBaseURL(baseURL string) *API {
+	if baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/"); baseURL != "" {
+		a.magpieBaseURL = baseURL
+	}
 	return a
 }
 
@@ -351,15 +346,61 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_workspace", "root must be a relative directory beneath the Runner workspace root")
 		return
 	}
+	identity, hasIdentity := IdentityFromRequest(r)
+	runnerPath := root
+	owner := ""
+	if hasIdentity {
+		if identity.UserID == "" {
+			writeErr(w, http.StatusUnauthorized, "unauthorized", "authenticated user identity is invalid")
+			return
+		}
+		owner = identity.UserID
+		var ok bool
+		runnerPath, ok = userWorkspaceRunnerPath(owner, root)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid_workspace", "root must remain beneath the authenticated user's workspace directory")
+			return
+		}
+	}
 	registrar, ok := a.runnerClient.(workspaceRegistrar)
 	if !ok {
 		writeErr(w, http.StatusServiceUnavailable, "runner_unavailable", "Runner workspace registration is required")
 		return
 	}
-	owner := requestOwnerID(r)
 	a.mu.Lock()
 	for _, existing := range a.workspaces {
-		if existing.RunnerPath == root && existing.OwnerUserID == owner {
+		if existing.RunnerPath == runnerPath && existing.OwnerUserID == owner {
+			registered, err := registrar.RegisterWorkspace(r.Context(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: existing.ID, RelativePath: runnerPath})
+			if err == nil {
+				err = validateWorkspaceRegistration(registered, existing.Root)
+			}
+			if err != nil {
+				a.mu.Unlock()
+				writeErr(w, http.StatusBadGateway, "runner_registration_failed", "Runner could not reconcile workspace registration")
+				return
+			}
+			if a.db != nil {
+				var stored sqlite.WorkspaceRecord
+				if err := a.db.WithContext(r.Context()).Select("canonical_root").Where("id = ?", existing.ID).First(&stored).Error; err != nil {
+					a.mu.Unlock()
+					writeErr(w, http.StatusInternalServerError, "workspace_persistence_failed", "workspace could not be loaded")
+					return
+				}
+				if err := validateWorkspaceRegistration(registered, stored.CanonicalRoot); err != nil {
+					a.mu.Unlock()
+					writeErr(w, http.StatusBadGateway, "runner_registration_failed", "Runner could not reconcile workspace registration")
+					return
+				}
+				if err := a.db.WithContext(r.Context()).Model(&sqlite.WorkspaceRecord{}).Where("id = ?", existing.ID).Updates(map[string]any{
+					"canonical_root": registered.Root, "is_git": registered.IsGit, "dirty": registered.Dirty,
+				}).Error; err != nil {
+					a.mu.Unlock()
+					writeErr(w, http.StatusInternalServerError, "workspace_persistence_failed", "workspace could not be saved")
+					return
+				}
+			}
+			existing.Root, existing.IsGit, existing.Dirty = registered.Root, registered.IsGit, registered.Dirty
+			a.workspaces[existing.ID] = existing
 			a.mu.Unlock()
 			writeData(w, http.StatusOK, existing)
 			return
@@ -367,8 +408,11 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	a.nextID++
 	id := "workspace-" + strconv.FormatInt(a.nextID, 10)
-	registered, err := registrar.RegisterWorkspace(r.Context(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: root})
-	if err != nil || registered == nil {
+	registered, err := registrar.RegisterWorkspace(r.Context(), &runnerv1.RegisterWorkspaceRequest{WorkspaceId: id, RelativePath: runnerPath})
+	if err == nil {
+		err = validateWorkspaceRegistration(registered, "")
+	}
+	if err != nil {
 		a.nextID--
 		a.mu.Unlock()
 		writeErr(w, http.StatusBadGateway, "runner_registration_failed", "Runner rejected workspace registration")
@@ -376,10 +420,10 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	// Client-created workspaces are always standard; model_private and
 	// group_shared are created only by internal services.
-	ws := workspace{ID: id, Root: registered.Root, IsGit: registered.IsGit, Dirty: registered.Dirty, Kind: wskind.Standard, Access: string(workspaceaccess.Editor), IsOwner: true, OwnerUserID: owner, RunnerPath: root}
+	ws := workspace{ID: id, Root: registered.Root, IsGit: registered.IsGit, Dirty: registered.Dirty, Kind: wskind.Standard, Access: string(workspaceaccess.Editor), IsOwner: true, OwnerUserID: owner, RunnerPath: runnerPath}
 	a.workspaces[id] = ws
 	if a.db != nil {
-		if err := a.db.Create(&sqlite.WorkspaceRecord{ID: id, OwnerUserID: owner, CanonicalRoot: ws.Root, RunnerPath: root, IsGit: ws.IsGit, Dirty: ws.Dirty, Kind: wskind.Standard}).Error; err != nil {
+		if err := a.db.Create(&sqlite.WorkspaceRecord{ID: id, OwnerUserID: owner, CanonicalRoot: ws.Root, RunnerPath: runnerPath, IsGit: ws.IsGit, Dirty: ws.Dirty, Kind: wskind.Standard}).Error; err != nil {
 			delete(a.workspaces, id)
 			a.nextID--
 			a.mu.Unlock()
@@ -391,9 +435,27 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	writeData(w, 201, ws)
 }
 
+func validateWorkspaceRegistration(registered *runnerv1.RegisterWorkspaceResponse, expectedRoot string) error {
+	if registered == nil {
+		return errors.New("Runner returned no workspace registration")
+	}
+	if strings.TrimSpace(registered.Root) == "" {
+		return errors.New("Runner returned an empty workspace root")
+	}
+	if expectedRoot != "" && registered.Root != expectedRoot {
+		return errors.New("Runner returned a different canonical workspace root")
+	}
+	return nil
+}
+
 func validRunnerRelativePath(value string) bool {
 	if strings.TrimSpace(value) == "" || strings.HasPrefix(value, "/") || filepath.IsAbs(value) || filepath.VolumeName(value) != "" || strings.Contains(value, `\`) || strings.Contains(value, ":") {
 		return false
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == ".." {
+			return false
+		}
 	}
 	clean := filepath.Clean(value)
 	// Reject the workspace root itself (".") so no single user can claim the
@@ -403,6 +465,38 @@ func validRunnerRelativePath(value string) bool {
 	}
 	return clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator))
 }
+
+func userWorkspaceRunnerPath(userID, root string) (string, bool) {
+	if userID == "" {
+		return "", false
+	}
+	userHash := sha256.Sum256([]byte(userID))
+	namespace := "users/" + hex.EncodeToString(userHash[:])
+	combined := path.Clean(path.Join(namespace, root))
+	if combined == namespace || !strings.HasPrefix(combined, namespace+"/") {
+		return "", false
+	}
+	return combined, true
+}
+
+// IsUserWorkspaceRunnerPath reports whether a relative Runner path is strictly
+// beneath the authenticated user's personal workspace namespace.
+func IsUserWorkspaceRunnerPath(userID, runnerPath string) bool {
+	if strings.TrimSpace(userID) == "" || !validRunnerRelativePath(runnerPath) {
+		return false
+	}
+	userHash := sha256.Sum256([]byte(userID))
+	namespace := "users/" + hex.EncodeToString(userHash[:])
+	clean := path.Clean(runnerPath)
+	return strings.HasPrefix(clean, namespace+"/")
+}
+
+// UserWorkspaceRunnerPath exposes the same owner-scoped mapping used when a
+// standard workspace is first registered, so startup recovery can validate it.
+func UserWorkspaceRunnerPath(userID, root string) (string, bool) {
+	return userWorkspaceRunnerPath(userID, root)
+}
+
 func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request) {
 	kindFilter := r.URL.Query().Get("kind")
 	if kindFilter != "" && !wskind.Valid(kindFilter) {
@@ -444,24 +538,27 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	a.nextID++
 	id := "task-" + strconv.FormatInt(a.nextID, 10)
 	now := time.Now().UTC()
-	t := &task{ID: id, State: "DRAFT", WorkspaceID: in.WorkspaceID, Title: taskTitleOrFallback("", in.Requirement), CreatedBy: owner, Origin: "direct", Requirement: in.Requirement, Acceptance: in.Acceptance, PlanVersion: 1, OwnerUserID: owner, CreatedAt: now, UpdatedAt: now}
+	t := &task{ID: id, RowVersion: 1, State: "DRAFT", WorkspaceID: in.WorkspaceID, Title: taskTitleOrFallback("", in.Requirement), CreatedBy: owner, Origin: "direct", Requirement: in.Requirement, Acceptance: in.Acceptance, PlanVersion: 1, OwnerUserID: owner, CreatedAt: now, UpdatedAt: now}
 	t.Plan.Version = t.PlanVersion
 	a.tasks[id] = t
 	a.metrics.TasksCreated.Add(1)
 	if a.db != nil {
 		raw, _ := json.Marshal(in.Acceptance)
-		if err := a.db.Save(&sqlite.TaskRecord{ID: id, OwnerUserID: owner, WorkspaceID: in.WorkspaceID, Title: t.Title, CreatedBy: owner, Origin: "direct", Requirement: in.Requirement, AcceptanceJSON: raw, State: t.State, PlanVersion: t.PlanVersion, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		if err := a.persistNewTask(r.Context(), t, &sqlite.TaskRecord{ID: id, RowVersion: 1, OwnerUserID: owner, WorkspaceID: in.WorkspaceID, Title: t.Title, CreatedBy: owner, Origin: "direct", Requirement: in.Requirement, AcceptanceJSON: raw, State: t.State, PlanVersion: t.PlanVersion, CreatedAt: now, UpdatedAt: now}); err != nil {
 			delete(a.tasks, id)
 			a.nextID--
+			a.refreshTaskAllocations()
 			a.mu.Unlock()
 			writeErr(w, http.StatusInternalServerError, "task_persistence_failed", "task could not be saved")
 			return
 		}
 	}
-	if err := a.append(t, "task.created", t); err != nil {
-		a.mu.Unlock()
-		writeErr(w, http.StatusInternalServerError, "event_persistence_failed", err.Error())
-		return
+	if a.db == nil {
+		if err := a.append(t, "task.created", t); err != nil {
+			a.mu.Unlock()
+			writeErr(w, http.StatusInternalServerError, "event_persistence_failed", err.Error())
+			return
+		}
 	}
 	a.mu.Unlock()
 	writeData(w, http.StatusCreated, t)
@@ -480,7 +577,7 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 }
 func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
-	t := a.tasks[taskID(r)]
+	t := a.taskForMutation(taskID(r))
 	if t == nil || !a.canEditWorkspace(r.Context(), t.WorkspaceID, requestOwnerID(r)) {
 		a.mu.Unlock()
 		writeErr(w, 404, "not_found", "task not found")
@@ -505,23 +602,13 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// A workflow built from role assignments carries the resolved-config
-	// snapshot: persist it on the run row and route its slot events into
-	// the task's event log.
+	// snapshot. Persist it atomically with the first ANALYZING claim, before
+	// any provider calls, rather than exposing it while the task is still DRAFT.
+	var councilSnapshot []byte
 	if snapshotter, ok := council.(interface{ CouncilSnapshot() []byte }); ok && a.councilRoles != nil {
 		if snapshot := snapshotter.CouncilSnapshot(); len(snapshot) > 0 {
-			_ = a.councilRoles.SaveCouncilConfig(r.Context(), taskID(r), "DRAFT", snapshot)
+			councilSnapshot = append([]byte(nil), snapshot...)
 		}
-	}
-	if setter, ok := council.(interface {
-		SetEventHook(councilengine.EventHook)
-	}); ok {
-		setter.SetEventHook(func(eventType string, data map[string]any) {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if current := a.tasks[taskID(r)]; current != nil {
-				_ = a.append(current, eventType, data)
-			}
-		})
 	}
 	var workspaceFiles []schema.WorkspaceFile
 	if _, ok := council.(appTask.WorkspaceCouncilPort); ok {
@@ -543,33 +630,74 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	var plan schema.ExecutionPlan
 	if council != nil {
-		a.metrics.CouncilRuns.Add(1)
-		if err := council.Analyze(r.Context(), requirement); err != nil {
-			a.metrics.CouncilFailures.Add(1)
-			writeErr(w, http.StatusBadGateway, "council_unavailable", err.Error())
-			return
-		}
+		// Claim the task durably before invoking Analyze: independent API
+		// instances may have stale DRAFT caches, so the row-version CAS is the
+		// shared boundary that prevents duplicate Council work and billing.
 		a.mu.Lock()
 		if t.State != "DRAFT" {
 			a.mu.Unlock()
-			writeErr(w, 409, "invalid_state", "task already started")
+			writeErr(w, http.StatusConflict, "invalid_state", "task already started")
 			return
 		}
-		if err := a.transitionTask(t, "ANALYZING"); err != nil {
+		var transitionErr error
+		if len(councilSnapshot) > 0 && a.councilRoles != nil {
+			transitionErr = a.transitionTaskWithCouncilConfig(t, "ANALYZING", councilSnapshot)
+		} else {
+			transitionErr = a.transitionTask(t, "ANALYZING")
+		}
+		a.mu.Unlock()
+		if transitionErr != nil {
+			writeTaskPersistenceErr(w, transitionErr)
+			return
+		}
+
+		a.metrics.CouncilRuns.Add(1)
+		if err := council.Analyze(r.Context(), requirement); err != nil {
+			a.metrics.CouncilFailures.Add(1)
+			active, transitionErr := a.failCouncilRun(t.ID)
+			if transitionErr != nil {
+				writeTaskPersistenceErr(w, transitionErr)
+				return
+			}
+			if !active {
+				writeErr(w, http.StatusConflict, "task_not_active", "task is no longer active")
+				return
+			}
+			writeErr(w, http.StatusBadGateway, "council_unavailable", err.Error())
+			return
+		}
+		// A concurrent cancellation can win while Analyze is running. Refresh
+		// persistent state before allowing the next provider stage.
+		a.mu.Lock()
+		if a.db != nil {
+			a.refreshTask(t.ID)
+			t = a.taskForMutation(t.ID)
+		}
+		if t == nil || !councilRunActive(t.State) {
 			a.mu.Unlock()
-			writeErr(w, http.StatusInternalServerError, "task_persistence_failed", err.Error())
+			writeErr(w, http.StatusConflict, "task_not_active", "task is no longer active")
 			return
 		}
 		a.mu.Unlock()
 		var err error
-		if progressCouncil, ok := council.(appTask.ProgressingWorkspaceCouncilPort); ok {
+		eventSink := councilengine.EventSink(func(eventType string, data map[string]any) error {
+			return a.appendCouncilRuntimeEvent(r.Context(), t.ID, eventType, data)
+		})
+		if eventCouncil, ok := council.(interface {
+			DeliberateWithWorkspaceProgressAndEvents(context.Context, string, []schema.WorkspaceFile, councilengine.Progress, councilengine.EventSink) (schema.ExecutionPlan, error)
+		}); ok {
+			plan, err = eventCouncil.DeliberateWithWorkspaceProgressAndEvents(r.Context(), requirement, workspaceFiles, councilengine.Progress(func(state string) error {
+				if state == "ANALYZING" {
+					return nil
+				}
+				return a.advanceCouncilStage(t.ID, state)
+			}), eventSink)
+		} else if progressCouncil, ok := council.(appTask.ProgressingWorkspaceCouncilPort); ok {
 			plan, err = progressCouncil.DeliberateWithWorkspaceProgress(r.Context(), requirement, workspaceFiles, func(state string) error {
 				if state == "ANALYZING" {
 					return nil
 				}
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				return a.transitionTask(t, state)
+				return a.advanceCouncilStage(t.ID, state)
 			})
 		} else if workspaceCouncil, ok := council.(appTask.WorkspaceCouncilPort); ok {
 			plan, err = workspaceCouncil.DeliberateWithWorkspace(r.Context(), requirement, workspaceFiles)
@@ -578,18 +706,30 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			a.metrics.CouncilFailures.Add(1)
-			a.mu.Lock()
-			if t.State != "FAILED" {
-				_ = a.transitionTask(t, "FAILED")
+			active, transitionErr := a.failCouncilRun(t.ID)
+			if transitionErr != nil {
+				writeTaskPersistenceErr(w, transitionErr)
+				return
 			}
-			a.mu.Unlock()
+			if !active {
+				writeErr(w, http.StatusConflict, "task_not_active", "task is no longer active")
+				return
+			}
 			writeErr(w, http.StatusBadGateway, "council_failed", err.Error())
 			return
 		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if t.State != "DRAFT" && t.State != "ANALYZING" {
+	if a.db != nil {
+		a.refreshTask(t.ID)
+		t = a.tasks[t.ID]
+	}
+	if t == nil {
+		writeErr(w, http.StatusConflict, "task_not_active", "task no longer exists")
+		return
+	}
+	if t.State != "DRAFT" && !councilRunActive(t.State) {
 		writeErr(w, 409, "invalid_state", "task already started")
 		return
 	}
@@ -611,11 +751,41 @@ func (a *API) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 	t.ApprovalHash = hash
 	if err := a.transitionTask(t, "AWAITING_APPROVAL"); err != nil {
-		writeErr(w, http.StatusInternalServerError, "task_persistence_failed", err.Error())
+		writeTaskPersistenceErr(w, err)
 		return
 	}
 	writeData(w, 200, t)
 }
+
+// advanceCouncilStage applies a stage transition to the latest local snapshot,
+// preserving runtime events appended while the Council call was in flight. The
+// persistent row-version CAS still detects writes from other API instances.
+func (a *API) advanceCouncilStage(id, state string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	current := a.taskForMutation(id)
+	if current == nil || !councilRunActive(current.State) {
+		return errCouncilTaskInactive
+	}
+	return a.transitionTask(current, state)
+}
+
+// failCouncilRun terminally marks a claimed run after Analyze/Deliberate fails
+// or its request context is cancelled. A concurrent CANCELLED/completed state
+// wins; this helper never overwrites it.
+func (a *API) failCouncilRun(id string) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.db != nil {
+		a.refreshTask(id)
+	}
+	current := a.taskForMutation(id)
+	if current == nil || !councilRunActive(current.State) {
+		return false, nil
+	}
+	return true, a.transitionTask(current, "FAILED")
+}
+
 // execFailure is a typed core failure carrying the exact HTTP status,
 // code and message the handlers have always produced. The cores below
 // return it; handlers map it back with writeErr, so behavior is
@@ -660,7 +830,7 @@ func (a *API) approveTask(w http.ResponseWriter, r *http.Request) {
 func (a *API) approveTaskCore(ctx context.Context, id string, planVersion int, approvalHash, actor string, check func(*task) *execFailure) (*task, string, *execFailure) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	t := a.tasks[id]
+	t := a.taskForMutation(id)
 	if t == nil {
 		return nil, "", &execFailure{Status: 404, Code: "not_found", Msg: "task not found"}
 	}
@@ -692,25 +862,27 @@ func (a *API) approveTaskCore(ctx context.Context, id string, planVersion int, a
 	if signErr != nil {
 		return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "signing_failed", Msg: "could not sign approval"}
 	}
+	approvalID := ""
+	if a.approvalRepo != nil {
+		approvalID = strconv.FormatInt(time.Now().UnixNano(), 10)
+		if err := a.approvalRepo.GrantTaskApproval(ctx, sqlite.ApprovalRecord{ID: approvalID, RunID: t.ID, PlanVersion: planVersion, SnapshotHash: approvalHash, Decision: "approved", Actor: actor, CreatedAt: time.Now().UTC()}, signature, expiresAt, nonce, t.RowVersion); err != nil {
+			a.refreshTask(t.ID)
+			return nil, "", taskPersistenceFailure(err)
+		}
+	}
 	t.ApprovalSignature = signature
 	t.ApprovalExpiresAt = expiresAt
 	t.ApprovalNonce = nonce
-	approvalID := ""
-	if a.approvalRepo != nil {
-		if err := a.approvalRepo.Invalidate(ctx, t.ID); err != nil {
-			return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "approval_persistence_failed", Msg: err.Error()}
-		}
-		approvalID = strconv.FormatInt(time.Now().UnixNano(), 10)
-		if err := a.approvalRepo.Save(ctx, sqlite.ApprovalRecord{ID: approvalID, RunID: t.ID, PlanVersion: planVersion, SnapshotHash: approvalHash, Decision: "approved", Actor: actor, CreatedAt: time.Now().UTC()}); err != nil {
-			return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "approval_persistence_failed", Msg: err.Error()}
-		}
-	}
 	t.Approved = true
-	if err := a.persistTask(t); err != nil {
-		return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "task_persistence_failed", Msg: err.Error()}
-	}
-	if err := a.append(t, "approval.created", approvalRequest{PlanVersion: planVersion, ApprovalHash: approvalHash}); err != nil {
-		return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
+	if a.approvalRepo != nil {
+		t.RowVersion++
+		t.UpdatedAt = time.Now().UTC()
+		a.rememberCommittedTask(t)
+	} else {
+		a.tasks[t.ID] = t
+		if err := a.append(t, "approval.created", approvalRequest{PlanVersion: planVersion, ApprovalHash: approvalHash}); err != nil {
+			return nil, "", &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
+		}
 	}
 	a.metrics.ApprovalsGranted.Add(1)
 	return t, approvalID, nil
@@ -723,7 +895,7 @@ func (a *API) rejectTask(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	t := a.tasks[taskID(r)]
+	t := a.taskForMutation(taskID(r))
 	if t == nil || !a.canEditWorkspace(r.Context(), t.WorkspaceID, requestOwnerID(r)) {
 		writeErr(w, 404, "not_found", "task not found")
 		return
@@ -735,6 +907,10 @@ func (a *API) rejectTask(w http.ResponseWriter, r *http.Request) {
 	reason, category, normErr := normalizeRejection(in)
 	if normErr != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_rejection", normErr.Error())
+		return
+	}
+	if t.State != "AWAITING_APPROVAL" {
+		writeErr(w, http.StatusConflict, "invalid_state", "task is not awaiting approval")
 		return
 	}
 	nonce, nonceErr := newApprovalNonce()
@@ -763,11 +939,13 @@ func (a *API) rejectTask(w http.ResponseWriter, r *http.Request) {
 		"plan_version":   t.PlanVersion,
 	}
 	if a.db != nil {
-		event, err := sqlite.NewRejectionRepository(a.db).RejectAtomically(r.Context(), record, "CANCELLED", eventData)
+		event, err := sqlite.NewRejectionRepository(a.db).RejectAtomically(r.Context(), record, "CANCELLED", eventData, t.RowVersion)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "rejection_failed", err.Error())
+			a.refreshTask(t.ID)
+			writeTaskPersistenceErr(w, err)
 			return
 		}
+		t.RowVersion++
 		t.Events = append(t.Events, Event{ID: event.Sequence, Type: "approval.rejected", Data: eventData, CreatedAt: event.CreatedAt})
 	} else {
 		a.rejections[t.ID] = append(a.rejections[t.ID], record)
@@ -782,6 +960,7 @@ func (a *API) rejectTask(w http.ResponseWriter, r *http.Request) {
 	t.ApprovalSignature = ""
 	t.ApprovalExpiresAt = 0
 	t.UpdatedAt = time.Now().UTC()
+	a.tasks[t.ID] = t
 	a.attachRejections(r.Context(), t)
 	a.metrics.ApprovalsRejected.Add(1)
 	writeData(w, 200, t)
@@ -791,15 +970,32 @@ func (a *API) getArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found", "artifact not found")
 		return
 	}
+	runID := taskID(r)
+	artifactID := pathvar.Vars(r)["artifactId"]
 	a.mu.Lock()
-	t := a.tasks[taskID(r)]
+	t := a.tasks[runID]
 	allowed := t != nil && a.canReadWorkspace(r.Context(), t.WorkspaceID, requestOwnerID(r))
+	state := ""
+	if t != nil {
+		state = t.State
+	}
 	a.mu.Unlock()
+	if allowed && strings.HasPrefix(artifactID, runID+"-verification-v") {
+		if a.db != nil {
+			var persisted sqlite.TaskRecord
+			if err := a.db.WithContext(r.Context()).Select("state").First(&persisted, "id = ?", runID).Error; err != nil {
+				allowed = false
+			} else {
+				state = persisted.State
+			}
+		}
+		allowed = allowed && state == "SUCCEEDED"
+	}
 	if !allowed {
 		writeErr(w, http.StatusNotFound, "not_found", "artifact not found")
 		return
 	}
-	env, err := a.artifactRepo.LoadForRun(r.Context(), pathvar.Vars(r)["artifactId"], taskID(r), "")
+	env, err := a.artifactRepo.LoadForRun(r.Context(), artifactID, runID, "")
 	if err != nil {
 		writeErr(w, 404, "not_found", "artifact not found")
 		return
@@ -829,7 +1025,7 @@ func (a *API) executeTask(w http.ResponseWriter, r *http.Request) {
 // is released around the Runner call exactly as the handler did.
 func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) *execFailure) (*task, *execFailure) {
 	a.mu.Lock()
-	t := a.tasks[id]
+	t := a.taskForMutation(id)
 	if t == nil {
 		a.mu.Unlock()
 		return nil, &execFailure{Status: 404, Code: "not_found", Msg: "task not found"}
@@ -839,6 +1035,20 @@ func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) 
 			a.mu.Unlock()
 			return nil, f
 		}
+	}
+	// Runner already finished and its successful receipt was persisted. Only
+	// finalize Council state; never send another execution for this crash window.
+	if t.State == "VERIFYING" {
+		if t.Verification == nil || t.Verification.Status != "SUCCEEDED" || t.Verification.RequestId != t.ID+":"+strconv.Itoa(t.PlanVersion) {
+			a.mu.Unlock()
+			return nil, &execFailure{Status: http.StatusConflict, Code: "execution_recovery_required", Msg: "verification result is missing or does not match this request"}
+		}
+		fail := a.finishTaskVerification(ctx, t)
+		a.mu.Unlock()
+		if fail != nil {
+			return nil, fail
+		}
+		return t, nil
 	}
 	resuming := t.State == "EXECUTING"
 	if t.State != "AWAITING_APPROVAL" && !resuming {
@@ -870,22 +1080,32 @@ func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) 
 		}
 	}
 	if a.approvalRepo != nil && !resuming {
-		consumed, err := a.approvalRepo.ConsumeAndMarkExecuting(ctx, t.ID, t.PlanVersion, t.ApprovalHash)
+		consumed, err := a.approvalRepo.ConsumeAndMarkExecuting(ctx, t.ID, t.PlanVersion, t.ApprovalHash, t.RowVersion)
 		if err != nil {
+			a.refreshTask(t.ID)
 			a.mu.Unlock()
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "approval_persistence_failed", Msg: err.Error()}
+			return nil, taskPersistenceFailure(err)
 		}
 		if !consumed {
+			a.refreshTask(t.ID)
 			a.mu.Unlock()
 			return nil, &execFailure{Status: http.StatusConflict, Code: "approval_consumed", Msg: "matching approval is no longer active"}
 		}
 	}
 	if !resuming {
 		t.State = "EXECUTING"
-		if err := a.append(t, "state.changed", map[string]string{"state": t.State}); err != nil {
+		if a.approvalRepo != nil {
+			t.RowVersion++
+			a.rememberCommittedTask(t)
+		} else if err := a.transitionTask(t, "EXECUTING"); err != nil {
 			a.mu.Unlock()
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
+			return nil, taskPersistenceFailure(err)
 		}
+	} else if err := a.persistTask(t); err != nil {
+		// Resume is a CAS checkpoint before sending the stable Runner request.
+		// This does not fence a Runner already executing that request.
+		a.mu.Unlock()
+		return nil, taskPersistenceFailure(err)
 	}
 	req := &runnerv1.ExecuteApprovedPlanRequest{RequestId: t.ID + ":" + strconv.Itoa(t.PlanVersion), RunId: t.ID, WorkspaceId: t.WorkspaceID, PlanVersion: int32(t.PlanVersion), ApprovalHash: t.ApprovalSignature, ExpiresAt: t.ApprovalExpiresAt, Nonce: t.ApprovalNonce, Acceptance: append([]string(nil), t.Plan.Acceptance...)}
 	for _, p := range t.Plan.Patches {
@@ -897,6 +1117,7 @@ func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) 
 	for _, c := range t.Plan.VerificationCommands {
 		req.VerificationCommands = append(req.VerificationCommands, &runnerv1.ApprovedCommand{Executable: c.Executable, Args: c.Args, WorkDir: c.WorkDir, TimeoutSeconds: int32(c.TimeoutSeconds), Purpose: c.Purpose})
 	}
+	executionRowVersion := t.RowVersion
 	// The request is fully snapshotted above; release the lock so the
 	// potentially multi-minute synchronous Runner call does not block every
 	// other API request. State write-back below re-acquires it.
@@ -905,18 +1126,36 @@ func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) 
 	resp, err := a.runnerClient.ExecuteApprovedPlan(ctx, req)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.db != nil {
+		a.refreshTask(t.ID)
+	}
+	current := a.tasks[t.ID]
+	if current == nil {
+		return nil, &execFailure{Status: http.StatusConflict, Code: "execution_state_changed", Msg: "task state changed while Runner was executing; result was not applied"}
+	}
+	if current.RowVersion != executionRowVersion {
+		return nil, taskPersistenceFailure(sqlite.ErrTaskVersionConflict)
+	}
+	if current.State != "EXECUTING" || current.PlanVersion != int(req.PlanVersion) {
+		return nil, &execFailure{Status: http.StatusConflict, Code: "execution_state_changed", Msg: "task state changed while Runner was executing; result was not applied"}
+	}
+	t = current
 	if err != nil {
 		a.metrics.RecordRunnerExecution(false, time.Since(runnerStarted))
 		return nil, &execFailure{Status: http.StatusBadGateway, Code: "runner_unavailable", Msg: err.Error()}
 	}
-	if resp == nil || resp.Status != "SUCCEEDED" {
+	if resp == nil || resp.RequestId != req.RequestId {
 		a.metrics.RecordRunnerExecution(false, time.Since(runnerStarted))
-		t.State = "FAILED"
-		if persistErr := a.persistTask(t); persistErr != nil {
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "task_persistence_failed", Msg: persistErr.Error()}
+		return nil, &execFailure{Status: http.StatusBadGateway, Code: "runner_invalid_response", Msg: "Runner returned a missing response or a response for a different request"}
+	}
+	if resp.Status != "SUCCEEDED" {
+		if resp.Status != "FAILED" {
+			a.metrics.RecordRunnerExecution(false, time.Since(runnerStarted))
+			return nil, &execFailure{Status: http.StatusBadGateway, Code: "runner_invalid_response", Msg: "Runner returned an unknown execution status"}
 		}
-		if appendErr := a.append(t, "state.changed", map[string]string{"state": t.State}); appendErr != nil {
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: appendErr.Error()}
+		a.metrics.RecordRunnerExecution(false, time.Since(runnerStarted))
+		if persistErr := a.transitionTask(t, "FAILED"); persistErr != nil {
+			return nil, taskPersistenceFailure(persistErr)
 		}
 		errorCode := "runner returned no result"
 		if resp != nil {
@@ -926,36 +1165,97 @@ func (a *API) executeTaskCore(ctx context.Context, id string, check func(*task) 
 	}
 	a.metrics.RecordRunnerExecution(true, time.Since(runnerStarted))
 	t.Verification = resp
-	if a.artifactRepo != nil {
-		artifactID := verificationArtifactIDFor(t.ID, t.PlanVersion)
-		verificationArtifact, artifactErr := artifactcore.New("runner.verification", artifactID, t.ID, resp)
-		if artifactErr != nil {
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "artifact_persistence_failed", Msg: "Runner verification artifact could not be encoded"}
-		}
-		if artifactErr = a.artifactRepo.SaveOwned(ctx, t.OwnerUserID, t.ID, verificationArtifact); artifactErr != nil {
-			return nil, &execFailure{Status: http.StatusInternalServerError, Code: "artifact_persistence_failed", Msg: "Runner verification artifact could not be stored"}
-		}
-		t.VerificationArtifactID = artifactID
+	if err := a.transitionTask(t, "VERIFYING"); err != nil {
+		return nil, taskPersistenceFailure(err)
 	}
-	t.State = "VERIFYING"
-	if err := a.persistTask(t); err != nil {
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "task_persistence_failed", Msg: err.Error()}
-	}
-	if err := a.append(t, "state.changed", map[string]string{"state": t.State}); err != nil {
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
-	}
-	t.State = "SUCCEEDED"
-	if err := a.persistTask(t); err != nil {
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "task_persistence_failed", Msg: err.Error()}
-	}
-	if err := a.append(t, "state.changed", map[string]string{"state": t.State}); err != nil {
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
+	if fail := a.finishTaskVerification(ctx, t); fail != nil {
+		return nil, fail
 	}
 	return t, nil
 }
 
+// Called with a.mu held, after a successful Runner receipt has been persisted.
+func (a *API) finishTaskVerification(ctx context.Context, t *task) *execFailure {
+	if fail := a.ensureVerificationArtifact(ctx, t); fail != nil {
+		return fail
+	}
+	if err := a.transitionTask(t, "SUCCEEDED"); err != nil {
+		return taskPersistenceFailure(err)
+	}
+	return nil
+}
+
+func (a *API) ensureVerificationArtifact(ctx context.Context, t *task) *execFailure {
+	if a.artifactRepo == nil {
+		return nil
+	}
+	if t.Verification == nil || t.Verification.Status != "SUCCEEDED" || t.Verification.RequestId != t.ID+":"+strconv.Itoa(t.PlanVersion) {
+		return &execFailure{Status: http.StatusConflict, Code: "execution_recovery_required", Msg: "verification result is missing or does not match this request"}
+	}
+	artifactID := verificationArtifactIDFor(t.ID, t.PlanVersion)
+	verificationArtifact, err := artifactcore.New("runner.verification", artifactID, t.ID, t.Verification)
+	if err != nil {
+		return &execFailure{Status: http.StatusInternalServerError, Code: "artifact_persistence_failed", Msg: "Runner verification artifact could not be encoded"}
+	}
+	// The task's durable Runner receipt is the source of truth. Rewriting the
+	// same stable artifact ID makes recovery idempotent after a crash between
+	// VERIFYING and SUCCEEDED.
+	if err := a.artifactRepo.SaveOwned(ctx, t.OwnerUserID, t.ID, verificationArtifact); err != nil {
+		return &execFailure{Status: http.StatusInternalServerError, Code: "artifact_persistence_failed", Msg: "Runner verification artifact could not be stored"}
+	}
+	t.VerificationArtifactID = artifactID
+	return nil
+}
+
 func verificationArtifactIDFor(taskID string, planVersion int) string {
 	return taskID + "-verification-v" + strconv.Itoa(planVersion)
+}
+
+var errCouncilTaskInactive = errors.New("council task is no longer active")
+
+func councilRunActive(state string) bool {
+	switch state {
+	case "ANALYZING", "PROPOSING", "REVIEWING", "JUDGING", "REDTEAM":
+		return true
+	default:
+		return false
+	}
+}
+
+// appendCouncilRuntimeEvent binds each slot event to its task invocation and
+// checks the durable task state in the same transaction as the event append.
+func (a *API) appendCouncilRuntimeEvent(ctx context.Context, id, typ string, data any) error {
+	if a.db == nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		current := a.tasks[id]
+		if current == nil || !councilRunActive(current.State) {
+			return errCouncilTaskInactive
+		}
+		return a.append(current, typ, data)
+	}
+	var saved sqlite.Event
+	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var record sqlite.TaskRecord
+		if err := tx.Select("state").Where("id = ?", id).First(&record).Error; err != nil {
+			return err
+		}
+		if !councilRunActive(record.State) {
+			return errCouncilTaskInactive
+		}
+		var err error
+		saved, err = sqlite.NewEventRepository(tx).Append(ctx, id, typ, data)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if current := a.tasks[id]; current != nil {
+		current.Events = append(current.Events, Event{ID: saved.Sequence, Type: saved.Type, Data: data, CreatedAt: saved.CreatedAt})
+	}
+	a.mu.Unlock()
+	return nil
 }
 
 func (a *API) cancelTask(w http.ResponseWriter, r *http.Request) {
@@ -979,7 +1279,7 @@ func (a *API) cancelTask(w http.ResponseWriter, r *http.Request) {
 func (a *API) cancelTaskCore(id string, check func(*task) *execFailure) (*task, *execFailure) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	t := a.tasks[id]
+	t := a.taskForMutation(id)
 	if t == nil {
 		return nil, &execFailure{Status: 404, Code: "not_found", Msg: "task not found"}
 	}
@@ -993,15 +1293,10 @@ func (a *API) cancelTaskCore(id string, check func(*task) *execFailure) (*task, 
 	if t.State == "EXECUTING" {
 		return nil, &execFailure{Status: http.StatusConflict, Code: "execution_in_progress", Msg: "task is executing and cannot be cancelled"}
 	}
-	prevState, prevApproved := t.State, t.Approved
 	t.State = "CANCELLED"
 	t.Approved = false
-	if err := a.persistTask(t); err != nil {
-		t.State, t.Approved = prevState, prevApproved
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "task_persistence_failed", Msg: err.Error()}
-	}
-	if err := a.append(t, "state.changed", map[string]string{"state": t.State}); err != nil {
-		return nil, &execFailure{Status: http.StatusInternalServerError, Code: "event_persistence_failed", Msg: err.Error()}
+	if err := a.persistTaskEvent(t, "state.changed", map[string]string{"state": t.State}); err != nil {
+		return nil, taskPersistenceFailure(err)
 	}
 	return t, nil
 }
@@ -1017,24 +1312,6 @@ func (a *API) append(t *task, typ string, data any) error {
 	}
 	t.Events = append(t.Events, e)
 	return nil
-}
-func (a *API) persistTask(t *task) error {
-	t.UpdatedAt = time.Now().UTC()
-	if a.db == nil {
-		return nil
-	}
-	raw, _ := json.Marshal(t.Acceptance)
-	plan, _ := json.Marshal(t.Plan)
-	verification, _ := json.Marshal(t.Verification)
-	return a.db.Model(&sqlite.TaskRecord{}).Where("id = ?", t.ID).Updates(map[string]any{"state": t.State, "plan_version": t.PlanVersion, "approval_hash": t.ApprovalHash, "approval_granted": t.Approved, "acceptance_json": raw, "plan_json": plan, "verification_json": verification, "updated_at": t.UpdatedAt}).Error
-}
-
-func (a *API) transitionTask(t *task, state string) error {
-	t.State = state
-	if err := a.persistTask(t); err != nil {
-		return err
-	}
-	return a.append(t, "state.changed", map[string]string{"state": state})
 }
 
 func requestOwnerID(r *http.Request) string {
