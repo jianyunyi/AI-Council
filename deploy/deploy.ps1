@@ -12,7 +12,7 @@ try {
  $backupOutcome='not-needed'; $backupPath=$null
  $running=& docker compose --env-file $EnvFile -f $compose ps --status running -q council
  if($running){ & (Join-Path $PSScriptRoot 'backup.ps1'); if($LASTEXITCODE -ne 0){throw 'Pre-upgrade backup failed.'}; $backupOutcome='created'; $backupPath=(Get-ChildItem (Join-Path $root '.data/backups') -Filter '*.aicb' | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName) }
- & docker compose --env-file $EnvFile -f $compose pull caddy prometheus
+ & docker compose --env-file $EnvFile -f $compose pull caddy
  if($LASTEXITCODE -ne 0){throw 'External image pull failed.'}
  & docker compose --env-file $EnvFile -f $compose build
  if ($LASTEXITCODE -ne 0) { throw 'Image build failed.' }
