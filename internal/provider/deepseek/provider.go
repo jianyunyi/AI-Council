@@ -56,8 +56,12 @@ func (p *Provider) Generate(ctx context.Context, req provider.Request) (provider
 	if err := httputil.DoJSON(ctx, p.client, http.MethodPost, httputil.Endpoint(p.baseURL, "chat/completions"), p.apiKey, payload, &out, p.Name()); err != nil {
 		return provider.Response{}, err
 	}
-	if len(out.Choices) == 0 || out.Choices[0].Message.Content == "" {
-		return provider.Response{}, &provider.APIError{Provider: p.Name(), Kind: provider.ErrInvalidOutput, Message: "response contained no choices"}
+	resp := provider.Response{ProviderRequestID: out.ID, Usage: provider.Usage{InputTokens: out.Usage.PromptTokens, OutputTokens: out.Usage.CompletionTokens}}
+	if len(out.Choices) > 0 {
+		resp.Content = []byte(out.Choices[0].Message.Content)
 	}
-	return provider.Response{Content: []byte(out.Choices[0].Message.Content), ProviderRequestID: out.ID, Usage: provider.Usage{InputTokens: out.Usage.PromptTokens, OutputTokens: out.Usage.CompletionTokens}}, nil
+	if len(out.Choices) == 0 || out.Choices[0].Message.Content == "" {
+		return resp, &provider.APIError{Provider: p.Name(), Kind: provider.ErrInvalidOutput, Message: "response contained no choices"}
+	}
+	return resp, nil
 }

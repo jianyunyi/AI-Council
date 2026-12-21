@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +13,23 @@ import (
 )
 
 type metricsProvider struct{}
+
+type failedUsageProvider struct{}
+
+func (failedUsageProvider) Name() string { return "openai" }
+func (failedUsageProvider) Generate(context.Context, Request) (Response, error) {
+	return Response{Usage: Usage{InputTokens: 10, OutputTokens: 5}}, errors.New("failed after reporting usage")
+}
+
+func TestMeteredProviderCountsReportedUsageOnFailure(t *testing.T) {
+	response, err := WithCostMeter(failedUsageProvider{}).Generate(context.Background(), Request{Model: "gpt-4o"})
+	if err == nil {
+		t.Fatal("provider error must be preserved")
+	}
+	if response.Usage.EstimatedCostMicros != 125 {
+		t.Fatalf("cost=%d, want 125", response.Usage.EstimatedCostMicros)
+	}
+}
 
 func (metricsProvider) Name() string { return "openai" }
 func (metricsProvider) Generate(context.Context, Request) (Response, error) {

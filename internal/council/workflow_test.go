@@ -56,7 +56,7 @@ func TestWorkflowDeliberateWithWorkspaceIncludesStructuredFilesInProposalBrief(t
 	proposer := &stagedProvider{name: "proposer", values: []any{schema.Proposal{ID: "p1"}}}
 	reviewer := &stagedProvider{name: "reviewer", values: []any{schema.PeerReview{Verdict: "approve"}}}
 	judge := &stagedProvider{name: "judge", values: []any{schema.CouncilDecision{Plan: schema.ExecutionPlan{Version: 1, Commands: []schema.Command{{Executable: "go", Args: []string{"test", "./..."}, TimeoutSeconds: 30}}}}}}
-	redTeam := &stagedProvider{name: "red-team", values: []any{schema.RedTeamReport{}}}
+	redTeam := &stagedProvider{name: "red-team", values: []any{schema.RedTeamReport{Blocking: []string{}, NonBlocking: []string{}, Recommendation: "proceed"}}}
 	workflow := NewWorkflow(NewEngine(provider.NewRegistry(proposer, reviewer, judge, redTeam), nil, Limits{}),
 		[]Seat{{ID: "proposer", Provider: "proposer", Model: "m"}},
 		[]Seat{{ID: "reviewer", Provider: "reviewer", Model: "m"}},
@@ -75,7 +75,7 @@ func TestWorkflowDeliberateReturnsJudgePlanAfterValidation(t *testing.T) {
 	reviewer := &stagedProvider{name: "reviewer", values: []any{schema.PeerReview{Verdict: "approve"}}}
 	judgePlan := schema.ExecutionPlan{Version: 1, Commands: []schema.Command{{Executable: "go", Args: []string{"test", "./..."}, TimeoutSeconds: 30}}}
 	judge := &stagedProvider{name: "judge", values: []any{schema.CouncilDecision{Plan: judgePlan}}}
-	redTeam := &stagedProvider{name: "red-team", values: []any{schema.RedTeamReport{}}}
+	redTeam := &stagedProvider{name: "red-team", values: []any{schema.RedTeamReport{Blocking: []string{}, NonBlocking: []string{}, Recommendation: "proceed"}}}
 	workflow := NewWorkflow(NewEngine(provider.NewRegistry(proposer, reviewer, judge, redTeam), nil, Limits{}),
 		[]Seat{{ID: "proposer", Provider: "proposer", Model: "m"}},
 		[]Seat{{ID: "reviewer", Provider: "reviewer", Model: "m"}},

@@ -7,3 +7,10 @@ web/.next
 !.env.example
 .tmp-go-cache
 .tmp-go-mod
+.cache
+.tmp-corepack
+.pnpm-store
+.data
+web/test-results
+web/out
+aicouncil-desktop.exe

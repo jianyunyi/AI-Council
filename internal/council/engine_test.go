@@ -3,6 +3,7 @@ package council
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,41 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 	"github.com/stretchr/testify/require"
 )
+
+type invalidJSONProvider struct{}
+
+func (invalidJSONProvider) Name() string { return `one` }
+func (invalidJSONProvider) Generate(context.Context, provider.Request) (provider.Response, error) {
+	return provider.Response{Content: []byte(`not valid JSON`)}, nil
+}
+
+func TestProposeInvalidJSONErrorIncludesStageAndDecoderReasonWithoutResponseBody(t *testing.T) {
+	e := NewEngine(provider.NewRegistry(invalidJSONProvider{}), nil, Limits{})
+
+	_, err := e.Propose(context.Background(), schema.TaskBrief{Requirement: `test`}, []Seat{{ID: `s1`, Provider: `one`, Model: `m1`}})
+
+	require.ErrorIs(t, err, ErrInvalidArtifact)
+	require.ErrorContains(t, err, `proposal response JSON decode`)
+	require.ErrorContains(t, err, `invalid character`)
+	require.NotContains(t, err.Error(), `not valid JSON`)
+}
+
+func TestProposePromptShowsConcreteJSONArrayShapes(t *testing.T) {
+	model := &recordingProvider{name: "one"}
+	e := NewEngine(provider.NewRegistry(model), nil, Limits{})
+
+	_, err := e.Propose(context.Background(), schema.TaskBrief{Requirement: "test"}, []Seat{{ID: "s1", Provider: "one", Model: "m1"}})
+	require.NoError(t, err)
+
+	model.mu.Lock()
+	require.Len(t, model.requests, 1)
+	prompt := model.requests[0].Messages[0].Content
+	model.mu.Unlock()
+
+	require.Contains(t, prompt, `"approach":["step"]`)
+	require.Contains(t, prompt, `"files":[{"path":"path/to/file"`)
+	require.Contains(t, prompt, `Array-valued fields must remain JSON arrays`)
+}
 
 type recordingProvider struct {
 	name     string
@@ -118,6 +154,179 @@ func TestBuildExecutionPlanUsesValidatedDecisionPlanAndTaskAcceptance(t *testing
 	require.Equal(t, decision.Plan.Commands, got.Commands)
 	require.Equal(t, decision.Plan.VerificationCommands, got.VerificationCommands)
 	require.Equal(t, []string{"task acceptance"}, got.Acceptance)
+}
+
+type judgeSequenceProvider struct {
+	responses []provider.Response
+	errors    []error
+	requests  []provider.Request
+}
+
+type deadlineProvider struct {
+	generate func(context.Context, provider.Request) (provider.Response, error)
+}
+
+func (model deadlineProvider) Name() string { return "deadline" }
+
+func (model deadlineProvider) Generate(ctx context.Context, request provider.Request) (provider.Response, error) {
+	return model.generate(ctx, request)
+}
+
+func TestDecisionStagesRespectTimeoutBudget(t *testing.T) {
+	for _, stage := range []string{"judge", "judge repair", "redteam"} {
+		for _, budget := range []struct {
+			name   string
+			stage  time.Duration
+			parent time.Duration
+		}{
+			{name: "stage deadline", stage: 20 * time.Millisecond, parent: time.Second},
+			{name: "earlier parent deadline", stage: time.Second, parent: 20 * time.Millisecond},
+			{name: "unconfigured stage deadline", parent: 20 * time.Millisecond},
+		} {
+			t.Run(stage+"/"+budget.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), budget.parent)
+				defer cancel()
+				parentDeadline, _ := ctx.Deadline()
+				var firstDeadline time.Time
+				calls := 0
+				model := deadlineProvider{generate: func(callContext context.Context, _ provider.Request) (provider.Response, error) {
+					calls++
+					deadline, present := callContext.Deadline()
+					require.True(t, present)
+					if budget.stage > 0 && budget.stage < budget.parent {
+						if !deadline.Before(parentDeadline) {
+							return provider.Response{}, errors.New("configured stage deadline was not applied")
+						}
+					} else {
+						require.Equal(t, parentDeadline, deadline)
+					}
+					if stage == "judge repair" && calls == 1 {
+						firstDeadline = deadline
+						return provider.Response{Content: []byte("invalid decision")}, nil
+					}
+					if stage == "judge repair" {
+						require.Equal(t, firstDeadline, deadline)
+					}
+					<-callContext.Done()
+					return provider.Response{}, callContext.Err()
+				}}
+				engine := NewEngine(provider.NewRegistry(model), nil, Limits{Timeout: budget.stage})
+				seat := Seat{ID: "decision", Provider: "deadline"}
+				var err error
+				if stage == "redteam" {
+					_, err = engine.RedTeam(ctx, schema.CouncilDecision{}, seat)
+				} else {
+					_, err = engine.Judge(ctx, nil, nil, seat)
+				}
+				require.ErrorContains(t, err, context.DeadlineExceeded.Error())
+				if stage == "judge repair" {
+					require.Equal(t, 2, calls)
+				} else {
+					require.Equal(t, 1, calls)
+				}
+			})
+		}
+	}
+}
+
+func (model *judgeSequenceProvider) Name() string { return "judge" }
+
+func (model *judgeSequenceProvider) Generate(_ context.Context, request provider.Request) (provider.Response, error) {
+	index := len(model.requests)
+	model.requests = append(model.requests, request)
+	if index < len(model.errors) && model.errors[index] != nil {
+		return provider.Response{}, model.errors[index]
+	}
+	if index >= len(model.responses) {
+		return provider.Response{}, errors.New("unexpected judge request")
+	}
+	return model.responses[index], nil
+}
+
+func TestJudgeRepairPreservesDecisionContextAndStrictJSONContract(t *testing.T) {
+	valid := []byte(`{"selected_aliases":["Proposal A"],"plan":{"version":1,"patches":[{"path":"message.txt","unified_diff":"@@ -1 +1 @@\n-before\n+after\n","before_hash":"expected-hash"}]}}`)
+	initial := []byte("invalid initial decision")
+	requestFailure := errors.New("provider unavailable")
+	cases := []struct {
+		name      string
+		responses []provider.Response
+		errors    []error
+		calls     int
+		wantError string
+	}{
+		{name: "valid initial decision", responses: []provider.Response{{Content: valid}}, calls: 1},
+		{name: "repair succeeds", responses: []provider.Response{{Content: initial}, {Content: valid}}, calls: 2},
+		{name: "repair remains invalid", responses: []provider.Response{{Content: initial}, {Content: []byte("still invalid")}}, calls: 2, wantError: "judge repair response JSON decode"},
+		{name: "repair remains fenced", responses: []provider.Response{{Content: initial}, {Content: []byte("```json\n" + string(valid) + "\n```")}}, calls: 2, wantError: "judge repair response JSON decode"},
+		{name: "initial provider failure", errors: []error{requestFailure}, calls: 1, wantError: "provider unavailable"},
+		{name: "repair provider failure", responses: []provider.Response{{Content: initial}}, errors: []error{nil, requestFailure}, calls: 2, wantError: "judge response repair request failed"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			model := &judgeSequenceProvider{responses: test.responses, errors: test.errors}
+			engine := NewEngine(provider.NewRegistry(model), nil, Limits{})
+			proposals := []Generated[schema.Proposal]{{Seat: Seat{ID: "proposer"}, Value: schema.Proposal{Summary: "fixture-only proposal"}}}
+
+			decision, err := engine.Judge(context.Background(), proposals, nil, Seat{ID: "judge", Provider: "judge", Model: "free"})
+
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				if test.calls == 2 {
+					require.ErrorIs(t, err, ErrInvalidArtifact)
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, decision.Value.Plan.Version)
+				require.Equal(t, "message.txt", decision.Value.Plan.Patches[0].Path)
+			}
+			require.Len(t, model.requests, test.calls)
+			if test.calls == 2 {
+				repair := model.requests[1]
+				require.Len(t, repair.Messages, 3)
+				require.Equal(t, model.requests[0].Messages[0], repair.Messages[0])
+				require.Equal(t, "assistant", repair.Messages[1].Role)
+				require.Equal(t, string(initial), repair.Messages[1].Content)
+				require.Equal(t, "user", repair.Messages[2].Role)
+				require.Contains(t, repair.Messages[2].Content, `"plan":{"version":1`)
+				require.Contains(t, repair.Messages[2].Content, "without Markdown fences or surrounding text")
+			}
+		})
+	}
+}
+
+func TestRedTeamPromptExplainsNativePatchPreconditions(t *testing.T) {
+	model := &judgeSequenceProvider{responses: []provider.Response{{Content: []byte(`{"blocking":[],"non_blocking":[],"recommendation":"proceed"}`)}}}
+	engine := NewEngine(provider.NewRegistry(model), nil, Limits{})
+	decision := schema.CouncilDecision{Plan: schema.ExecutionPlan{
+		Version: 1,
+		Patches: []schema.Patch{{Path: "message.txt", UnifiedDiff: "@@ -1 +1 @@\n-before\n+after\n", BeforeHash: "expected-hash"}},
+	}}
+
+	_, err := engine.RedTeam(context.Background(), decision, Seat{ID: "red-team", Provider: "judge", Model: "m1"})
+	require.NoError(t, err)
+
+	require.Len(t, model.requests, 1)
+	prompt := model.requests[0].Messages[0].Content
+	require.Contains(t, prompt, "Runner checks each nonempty before_hash against the current file bytes before writing any patch")
+	require.Contains(t, prompt, "verification_commands run after patches and commands, not before patches")
+	require.Contains(t, prompt, "Empty commands or verification_commands alone are not blocking findings")
+	require.Contains(t, prompt, "Report concrete remaining risks")
+	require.Contains(t, prompt, `"blocking":[]`)
+	require.NotContains(t, prompt, `"blocking":["blocking finding"]`)
+}
+
+func TestBuildExecutionPlanAcceptsPatchOnlyWithNativeHashPrecondition(t *testing.T) {
+	decision := schema.CouncilDecision{Plan: schema.ExecutionPlan{
+		Version: 1,
+		Patches: []schema.Patch{{Path: "message.txt", UnifiedDiff: "@@ -1 +1 @@\n-before\n+after\n", BeforeHash: "expected-hash"}},
+	}}
+
+	plan, err := BuildExecutionPlan(decision, schema.RedTeamReport{}, []string{"message.txt contains after followed by LF"})
+
+	require.NoError(t, err)
+	require.Equal(t, decision.Plan.Patches, plan.Patches)
+	require.Empty(t, plan.Commands)
+	require.Empty(t, plan.VerificationCommands)
 }
 
 func TestBuildExecutionPlanRejectsRedTeamBlockers(t *testing.T) {

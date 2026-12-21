@@ -5,9 +5,12 @@ import {afterEach,describe,expect,it,vi} from 'vitest'
 import {CouncilTower} from './council-tower'
 import {getActiveStageIndex} from './remotion/deliberation-composition'
 
-vi.mock('@remotion/player',()=>({
-  Player:({className,style}:{className?:string,style?:React.CSSProperties})=><div className={className} data-testid="remotion-player" style={style} />,
-}))
+vi.mock('@remotion/player',async()=>{
+  const {forwardRef}=await import('react')
+  return {Player:forwardRef<HTMLDivElement, {className?:string,style?:React.CSSProperties}>(
+    ({className,style},ref)=><div className={className} data-testid="remotion-player" style={style} />
+  )}
+})
 
 afterEach(cleanup)
 

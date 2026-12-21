@@ -26,8 +26,8 @@ func (e *APIError) Error() string {
 func (e *APIError) Unwrap() error { return e.Kind }
 
 type Message struct {
-	Role    string
-	Content string
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
 type Usage struct {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	runnergrpc "github.com/aicouncil/aicouncil/internal/runner/grpc"
+	"github.com/aicouncil/aicouncil/internal/runner/idempotency"
 	runnerv1 "github.com/aicouncil/aicouncil/internal/runner/rpc/generated"
 	"github.com/aicouncil/aicouncil/internal/security/tlsconfig"
 	storage "github.com/aicouncil/aicouncil/internal/storage/sqlite"
@@ -29,6 +30,11 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file for gRPC (hot reloaded)")
 	tlsKey := flag.String("tls-key", "", "TLS private key file for gRPC (hot reloaded)")
 	flag.Parse()
+	owner, err := idempotency.AcquireOwner(*dbPath)
+	if err != nil {
+		panic(err)
+	}
+	defer owner.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -39,6 +45,14 @@ func main() {
 	}
 	db, err := storage.Open(*dbPath)
 	if err != nil {
+		panic(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		panic(err)
+	}
+	defer pool.Close()
+	if err := idempotency.NewWithDB(db).RecoverInterrupted(); err != nil {
 		panic(err)
 	}
 	rpcService, err := runnergrpc.NewServiceWithDB(*workspaceRoot, db)
@@ -63,7 +77,9 @@ func main() {
 		panic(err)
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -80,4 +96,5 @@ func main() {
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		panic(err)
 	}
+	<-shutdownDone
 }

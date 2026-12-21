@@ -12,7 +12,7 @@ const push=vi.hoisted(()=>vi.fn())
 const desktop=vi.hoisted(()=>({desktopBridge:vi.fn()}))
 
 vi.mock('@/lib/api',()=>api)
-vi.mock('next/navigation',()=>({useRouter:()=>({push})}))
+vi.mock('next/navigation',()=>({useRouter:()=>({push}),usePathname:()=>'/tasks/new'}))
 vi.mock('@/lib/desktop',()=>({getDesktopRuntime:()=>undefined}))
 vi.mock('@/lib/desktop-bridge',()=>desktop)
 vi.mock('@/components/auth-session',()=>({
@@ -53,6 +53,13 @@ describe('NewTask',()=>{
     fireEvent.submit(screen.getByRole('button',{name:'开始协作分析'}).closest('form')!)
     await waitFor(()=>expect(api.createTask).toHaveBeenCalledWith({workspaceId:'workspace-1',requirement:'交付工作区流程',acceptance:['测试通过']}))
     expect(push).toHaveBeenCalledWith('/tasks/task-1')
+  })
+
+  it('selects an editable workspace ahead of viewer-only entries',async()=>{
+    api.listWorkspaces.mockResolvedValue([{id:'readonly',root:'/shared',access:'viewer'},{id:'edit',root:'/project',access:'editor'}])
+    render(<NewTask />)
+    expect((await screen.findByRole('option',{name:'/shared（只读）'}) as HTMLOptionElement).disabled).toBe(true)
+    expect((screen.getByLabelText('工作区') as HTMLSelectElement).value).toBe('edit')
   })
 
   it('registers the running desktop workspace before task creation',async()=>{

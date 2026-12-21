@@ -13,7 +13,10 @@ import (
 	"github.com/aicouncil/aicouncil/internal/provider"
 )
 
-const maxErrorBody = 2048
+const (
+	maxErrorBody    = 2048
+	maxResponseBody = 16 << 20
+)
 
 func Endpoint(base, path string) string {
 	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(path, "/")
@@ -48,10 +51,17 @@ func DoJSONWithHeaders(ctx context.Context, client *http.Client, method, url str
 		if err != nil {
 			return fmt.Errorf("%s: request failed: %w", providerName, err)
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+		bodyLimit := int64(maxErrorBody)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			bodyLimit = maxResponseBody
+		}
+		data, err = io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 		resp.Body.Close()
 		if err != nil {
 			return fmt.Errorf("%s: read response: %w", providerName, err)
+		}
+		if bodyLimit == maxResponseBody && int64(len(data)) > bodyLimit {
+			return fmt.Errorf("%s: response exceeds maximum size of %d bytes", providerName, bodyLimit)
 		}
 		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
 			break

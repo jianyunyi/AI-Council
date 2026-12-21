@@ -169,18 +169,24 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 	if req.RequestId == "" {
 		return nil, status.Error(codes.InvalidArgument, "request_id is required")
 	}
+	if saved, ok := s.idem.Get(req.RequestId); ok {
+		return saved, nil
+	}
 	runtime, err := s.runtimeForWorkspace(req.GetWorkspaceId())
 	if err != nil {
 		return nil, err
 	}
+	release, err := s.idem.Begin(req.RequestId)
+	if err != nil {
+		if errors.Is(err, idempotency.ErrInProgress) {
+			return nil, status.Error(codes.Aborted, "execution already in progress")
+		}
+		return nil, status.Error(codes.Internal, "execution claim could not be persisted")
+	}
+	defer release()
 	if saved, ok := s.idem.Get(req.RequestId); ok {
 		return saved, nil
 	}
-	release, err := s.idem.Begin(req.RequestId)
-	if err != nil {
-		return nil, status.Error(codes.Aborted, "execution already in progress")
-	}
-	defer release()
 	plan := schema.ExecutionPlan{Version: int(req.PlanVersion), Acceptance: req.Acceptance}
 	if plan.Acceptance == nil {
 		plan.Acceptance = []string{}
@@ -201,6 +207,9 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 		plan.Commands = []schema.Command{}
 	}
 	if err := approval.Verify(req.ApprovalHash, req.RunId, req.WorkspaceId, plan); err != nil {
+		if persistErr := s.idem.Complete(req.RequestId, &runnerv1.ExecuteApprovedPlanResponse{RequestId: req.RequestId, Status: "FAILED", ErrorCode: "approval_mismatch"}); persistErr != nil {
+			return nil, status.Error(codes.Internal, "execution result could not be persisted")
+		}
 		return nil, status.Error(codes.PermissionDenied, "approval mismatch")
 	}
 	response := &runnerv1.ExecuteApprovedPlanResponse{RequestId: req.RequestId, Status: "SUCCEEDED"}
@@ -214,7 +223,9 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 			if errors.As(err, &rollbackErr) {
 				response.ErrorCode = "rollback_failed:patch_failed"
 			}
-			s.idem.Complete(req.RequestId, response)
+			if err := s.idem.Complete(req.RequestId, response); err != nil {
+				return nil, status.Error(codes.Internal, "execution result could not be persisted")
+			}
 			return response, nil
 		}
 	}
@@ -241,6 +252,8 @@ func (s *Service) ExecuteApprovedPlan(ctx context.Context, req *runnerv1.Execute
 	if runCommands(plan.Commands, "command") {
 		runCommands(plan.VerificationCommands, "verification")
 	}
-	s.idem.Complete(req.RequestId, response)
+	if err := s.idem.Complete(req.RequestId, response); err != nil {
+		return nil, status.Error(codes.Internal, "execution result could not be persisted")
+	}
 	return response, nil
 }
