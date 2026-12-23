@@ -11,9 +11,13 @@ import (
 )
 
 func UnaryAuthInterceptor(expected string) grpc.ServerOption {
-	return grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	return grpc.UnaryInterceptor(unaryAuthInterceptor(expected))
+}
+
+func unaryAuthInterceptor(expected string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if expected == "" {
-			return handler(ctx, req)
+			return nil, status.Error(codes.Unauthenticated, "runner authorization is not configured")
 		}
 		md, ok := metadata.FromIncomingContext(ctx)
 		if !ok {
@@ -32,5 +36,5 @@ func UnaryAuthInterceptor(expected string) grpc.ServerOption {
 			return nil, status.Error(codes.PermissionDenied, "invalid token")
 		}
 		return handler(ctx, req)
-	})
+	}
 }
