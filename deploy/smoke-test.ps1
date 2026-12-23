@@ -61,7 +61,12 @@ try {
     $composeConfig = ($composeJson -join "`n") | ConvertFrom-Json
     $workspaceMount = @($composeConfig.services.runner.volumes | Where-Object { $_.target -eq '/workspace' }) | Select-Object -First 1
     if (-not $workspaceMount -or $workspaceMount.type -ne 'bind' -or -not $workspaceMount.source) { throw 'Runner /workspace must be a host bind mount for smoke-test cleanup.' }
-    $workspaceDirectory = Join-Path $workspaceMount.source $workspaceName
+    # RBAC workspaces are namespaced beneath the authenticated subject. The
+    # Council API applies this mapping before asking Runner to register it, so
+    # prepare the same path in the bind mount before creating the workspace.
+    $subjectHash = [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($AdminSubject))
+    $subjectDigest = -join ($subjectHash | ForEach-Object { $_.ToString('x2') })
+    $workspaceDirectory = Join-Path $workspaceMount.source (Join-Path "users/$subjectDigest" $workspaceName)
     New-Item -ItemType Directory -Path $workspaceDirectory -ErrorAction Stop | Out-Null
     $workspace = Invoke-SmokeJson '/api/v1/workspaces' @{ root=$workspaceName } @(201) 5
     if (-not $workspace.data.id) { throw 'Workspace registration did not return an ID.' }
