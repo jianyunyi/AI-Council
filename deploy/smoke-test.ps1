@@ -18,17 +18,26 @@ $session = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
 $webArgs = @{ WebSession=$session; TimeoutSec=15 }
 if ($SkipCertificateCheck) { $webArgs.SkipCertificateCheck = $true }
 
-function Invoke-SmokeJson([string]$Path, [object]$Body, [int[]]$ExpectedStatus = @(200,201)) {
+function Invoke-SmokeJson([string]$Path, [object]$Body, [int[]]$ExpectedStatus = @(200,201), [int]$Attempts = 1) {
     $args = @{} + $webArgs
     $args.Uri = "$base$Path"
     $args.Method = 'Post'
     $args.ContentType = 'application/json'
     if ($null -ne $Body) { $args.Body = $Body | ConvertTo-Json -Depth 12 -Compress }
-    try { $result = Invoke-RestMethod @args -StatusCodeVariable status } catch {
-        throw "Smoke request $Path failed: $($_.Exception.Message)"
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            $result = Invoke-RestMethod @args -StatusCodeVariable status
+            if ($status -in $ExpectedStatus) { return $result }
+            if ($status -notin @(502,503) -or $attempt -eq $Attempts) {
+                throw "Smoke request $Path returned HTTP $status; expected $($ExpectedStatus -join ', ')"
+            }
+        } catch {
+            if ($attempt -eq $Attempts -or $_.Exception.Response.StatusCode.value__ -notin @(502,503)) {
+                throw "Smoke request $Path failed: $($_.Exception.Message)"
+            }
+        }
+        Start-Sleep -Seconds 2
     }
-    if ($status -notin $ExpectedStatus) { throw "Smoke request $Path returned HTTP $status; expected $($ExpectedStatus -join ', ')" }
-    return $result
 }
 
 try {
@@ -54,7 +63,7 @@ try {
     if (-not $workspaceMount -or $workspaceMount.type -ne 'bind' -or -not $workspaceMount.source) { throw 'Runner /workspace must be a host bind mount for smoke-test cleanup.' }
     $workspaceDirectory = Join-Path $workspaceMount.source $workspaceName
     New-Item -ItemType Directory -Path $workspaceDirectory -ErrorAction Stop | Out-Null
-    $workspace = Invoke-SmokeJson '/api/v1/workspaces' @{ root=$workspaceName } @(201)
+    $workspace = Invoke-SmokeJson '/api/v1/workspaces' @{ root=$workspaceName } @(201) 5
     if (-not $workspace.data.id) { throw 'Workspace registration did not return an ID.' }
     $task = Invoke-SmokeJson '/api/v1/tasks' @{ workspace_id=$workspace.data.id; requirement='Release smoke approval guard'; acceptance=@('approval is required') } @(201)
     $executeArgs = @{} + $webArgs

@@ -125,6 +125,7 @@ jobs:
       - name: Stop disposable smoke stack and remove its data
         if: always()
         run: |
+          docker compose -p aicouncil-release -f deploy/docker-compose.yml -f deploy/release-smoke.override.yml logs --no-color --tail=200 || true
           docker compose -p aicouncil-release -f deploy/docker-compose.yml -f deploy/release-smoke.override.yml down -v --remove-orphans || true
           rm -rf "$TLS_CERT_DIRECTORY" "$WORKSPACE_DIRECTORY"
           rm -f deploy/release-smoke.override.yml
