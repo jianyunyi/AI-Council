@@ -15,7 +15,7 @@ import (
 
 const (
 	desktopStartupTimeout = 30 * time.Second
-	desktopVersion        = "0.1.0"
+	desktopVersion        = "0.2.3"
 )
 
 type DesktopStatus struct {

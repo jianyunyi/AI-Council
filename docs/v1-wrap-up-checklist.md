@@ -7,7 +7,7 @@
 
 | # | 计划 | 代码 | 判断依据 |
 |---|---|---|---|
-| 1 | single-host-production-v1 Task 6 Step 2：执行记录要有 `pending/running/succeeded/failed/cancelled` 状态，重启时把过期的 running 记录转为 `failed`，错误码 `runner_interrupted` | `internal/runner/idempotency/store.go` | 只有 `"running"` 和 `"complete"` 两种状态，也没有开始/结束时间字段。记录一旦停在 running，`Begin` 就会一直返回 `ErrInProgress`，没有任何恢复逻辑。整个代码库搜不到 `runner_interrupted`。 |
+| 1 | single-host-production-v1 Task 6 Step 2：执行记录要有 `pending/running/succeeded/failed/cancelled` 状态，重启时把过期的 running 记录转为 `failed`，错误码 `runner_interrupted` | `internal/runner/idempotency/store.go`、`internal/runner/grpc/service.go` | **已过时，2026-12-23 复核关闭。** `NewServiceWithDB` 在获取 Runner 数据库实例锁并建立工作区注册表后调用 `RecoverInterrupted()`；它把存量 `running` 记录保存为 `runner_interrupted` 失败结果。`internal/runner/grpc/recovery_test.go` 覆盖执行前中断、执行副作用后中断和成功完成后三种重启行为，并验证不会重放副作用。状态名仍为 `running/complete`，对外失败结果由 response 表示。 |
 | 2 | 同计划 Task 6 Step 3：Runner 容器要有只读根文件系统、`no-new-privileges`、CPU/内存/pids 限制 | `deploy/docker-compose.yml` 中的 `runner` 服务 | 只配了 command、healthcheck、volumes 和 `app` 网络，没有 `read_only`、`security_opt`、`pids_limit`、`mem_limit`/`cpus`。 |
 | 3 | 同计划 Task 6 Step 1：gRPC interceptor 要拒绝“非本地网络地址” | `internal/runner/grpc/auth.go` | 只校验 Bearer Token，没有读取 peer 地址。另外，`expected` 为空时会直接放行。 |
 | 4 | 同计划 Task 1 Files：创建 `cmd/aicouncil-admin/main_test.go` | `cmd/aicouncil-admin/` 目录下只有 `main.go` | 文件不存在，计划里列的退出码测试没有对应代码。 |
@@ -25,11 +25,14 @@
 | 11 | single-host Task 5 写的是 `internal/observability/logging/http.go` | 日志代码在 `internal/transport/council/logging.go` | `internal/observability/` 下只有 `metrics`。 |
 | 12 | single-host Task 7 写的是 `deploy/monitoring/grafana-dashboard.json`；09-01 观测计划写的是 `deploy/grafana/aicouncil-dashboard.json` 和 `deploy/prometheus/alerts.yml` | 实际文件是 `deploy/grafana/dashboard.json` | 路径对不上；`alerts.yml` 不存在。 |
 | 13 | workspace-sharing Task 2 要求 `Service` 只解析已注册的工作区 | Compose 里 Council 硬编码了 `--runner runner:9091`，而迁移读取的是 `RUNNER_WORKSPACE_ROOT`（默认 `/workspace`），Runner 的 `--workspace-root /workspace` 也是硬编码 | 两边靠同一个默认值隐式保持一致。改了其中一处，迁移就会误判。 |
-| 14 | `build/version.json` 写的是 `"version": "0.1.0"` 和 `AI-Council-Setup-0.1.0.exe` | 仓库已经发到 v0.2.0 之后 | 桌面安装包的版本号没有跟着升。 |
+| 14 | `build/version.json` 写的是 `"version": "0.1.0"` 和 `AI-Council-Setup-0.1.0.exe` | `build/version.json`、`.github/workflows/desktop.yml` | **已修复配置，2026-12-23。** 当前版本统一为 `0.2.3`，installer 名称为 `AI-Council-Setup-0.2.3.exe`；标签发布前会校验 `v0.2.3` 与该值一致。GitHub Release 上传仍需成功运行该标签工作流。 |
 | 15 | README 末尾多了一个独立的 `# Deployment` 一级标题 | — | 与上面的“生产：HTTPS 同域 Compose 部署”一节重复，看起来是合并残留。 |
 | 16 | `docs/operations/single-host.md` 的标题是 “Single-host backup and restore” | 实际内容涵盖部署、回滚、工作区和共享 | 标题太窄，和内容不符。 |
 
 ### C. 待人工核实（我没能确认）
+
+- **Windows 桌面 Runner 工作区能力仍受阻（S1）**：`internal/runner/pathguard/guard.go` 的 `Supported()` 明确拒绝 Windows，原因是 NTFS 短文件名别名与文件句柄约束没有原生验证。README 已标注桌面壳可构建，但工作区功能不可用。解除限制需要 Windows 原生测试覆盖敏感路径、`.git`、别名、reparse point、并发目录替换和事务回滚，不能只删除 fail-closed 检查。
+- **稳定版桌面 Release 尚未发布（待外部验证）**：工作流现已配置在 `v0.2.3` 标签推送后发布安装包、便携 ZIP 和 SHA-256。需要 GitHub Actions 的 Windows job 实际成功，才能确认稳定版附件可下载。
 
 - OAuth 是否真的实现了 PKCE，Google 是否校验 ID token 的 issuer 和 audience（single-host Task 3）。`oauth/service.go` 我没有逐行审完。
 - 备份格式：计划写的是“制品只记 manifest”，代码则要求 `AICOUNCIL_BACKUP_KEY`，看起来是加密归档（`internal/backup/archive.go`）。是计划后来改了，还是实现偏离了计划，需要对照规格确认。
