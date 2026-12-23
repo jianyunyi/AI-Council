@@ -208,7 +208,7 @@ function ShellFrame({children}: {children: React.ReactNode}) {
 
   return (
     <WorkspaceContext.Provider value={{workspaces, currentId, setCurrentId, reload: reloadWorkspaces}}>
-      <div className="app-shell">
+      <div className={`app-shell${auth.isDesktop ? ' app-shell--desktop' : ''}`}>
         <header className="topbar">
           <Link className="topbar__brand" href="/" aria-label="AI Council 首页"><strong>AI Council</strong><span>多模型协商与受控执行</span></Link>
           <WorkspaceSwitcher />

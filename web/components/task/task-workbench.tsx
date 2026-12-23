@@ -34,9 +34,44 @@ function CommandList({commands, title}: {commands: Command[]; title: string}) {
 function StageTimeline({task, events}: {task: Task; events: CouncilEvent[]}) {
   const current = stageIndexOf(task.state)
   const failed = task.state === 'FAILED'
+  const traceRows = [
+    {agent: 'Council', role: '协调器', color: 'trace-row--violet', steps: ['接收任务', '组织提案', '裁判决策']},
+    {agent: 'Runner', role: '执行器', color: 'trace-row--blue', steps: ['准备工作区', '执行计划', '运行验收']},
+    {agent: 'Human', role: '审批者', color: 'trace-row--green', steps: ['审阅计划', '批准执行', '确认结果']},
+  ]
+  const traceProgress = task.state === 'SUCCEEDED' ? 100 : Math.round(((current + (task.state === 'AWAITING_APPROVAL' ? 0.5 : 0.2)) / STAGES.length) * 100)
+  const recentEvents = events.slice(-6)
   return (
     <section className="card" aria-label="时间线">
-      <h2>时间线</h2>
+      <div className="trace-head">
+        <div>
+          <h2>执行轨迹</h2>
+          <p className="small muted">协商步骤、受控执行与人工批准的实时编排</p>
+        </div>
+        <strong className="trace-total">{Math.max(0, Math.min(100, traceProgress))}%</strong>
+      </div>
+      <div className="trace-board" aria-label="执行步骤轨迹">
+        <div className="trace-scale"><span>开始</span><span>协商</span><span>批准</span><span>执行</span><span>完成</span></div>
+        {traceRows.map((row, rowIndex) => (
+          <div className={`trace-row ${row.color}`} key={row.agent}>
+            <div className="trace-agent"><strong>{row.agent}</strong><span>{row.role}</span></div>
+            <div className="trace-lane">
+              <span className="trace-bar" style={{width: `${Math.max(18, Math.min(100, traceProgress + 8 - rowIndex * 10))}%`}} />
+              {row.steps.map((step, index) => (
+                <span className="trace-step" key={step} style={{left: `${12 + index * 34}%`}}>
+                  <i aria-hidden="true" />{step}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="trace-summary">
+        <span><i className="trace-dot trace-dot--live" />{task.state === 'SUCCEEDED' ? '已完成' : stateLabel(task.state)}</span>
+        <span><i className="trace-dot trace-dot--event" />{events.length} 个实时事件</span>
+        <span className="trace-summary__latest">{recentEvents.at(-1)?.event ?? '等待下一事件'}</span>
+      </div>
+      <h3>阶段时间线</h3>
       <ol className="timeline">
         {STAGES.map((stage, index) => {
           const state = task.state === 'SUCCEEDED' || index < current ? 'done' : index === current ? (failed ? 'fail' : 'current') : 'todo'
