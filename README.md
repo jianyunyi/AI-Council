@@ -4,7 +4,9 @@
 
 Windows 安装包包含 Wails 桌面壳、Council 服务和 Workspace Runner。安装后从开始菜单启动，运行数据、DPAPI 保护的 Provider 密钥和限额日志保存在 `%LOCALAPPDATA%\AI-Council`，升级与卸载不会删除这些用户数据。
 
-本地构建：先执行 `pnpm --dir web install --frozen-lockfile` 和 `pnpm --dir web desktop:build`，再构建三个 Windows 可执行文件至 `dist`，最后用 Inno Setup 执行 `iscc build/windows/installer.iss`。GitHub 标签构建会自动生成 EXE、安装包及 SHA-256 文件。
+**当前 Windows 限制：桌面壳和安装包可以构建与启动，但 Runner 在 Windows 上会因工作区能力检查失败而拒绝启动。** 因此 Windows 当前不能登记、读取或执行本地 Workspace。项目暂时只在 Linux、macOS 和 FreeBSD 启用 Runner 工作区能力；Windows 的 NTFS 短文件名别名和目录句柄约束尚未完成原生验证。不要通过移除能力检查来绕过此限制。桌面发布工作流会构建和上传安装包，但这不代表 Windows 工作区功能已验收。
+
+本地构建：先执行 `pnpm --dir web install --frozen-lockfile` 和 `pnpm --dir web desktop:build`，再构建三个 Windows 可执行文件至 `dist`，最后用 Inno Setup 执行 `iscc build/windows/installer.iss`。推送与 `build/version.json` 一致的 `v*` 标签后，GitHub Actions 会生成安装包、便携 ZIP、SHA-256 文件并上传 Release。工作流派发只生成 Actions artifact，不发布 GitHub Release。
 
 桌面壳的 `ExportDiagnostics(destination)` 可生成脱敏支持包；详见 [build/diagnostics.md](build/diagnostics.md)。
 
@@ -32,7 +34,7 @@ AI Council 是一个“多模型协同 + 人工批准执行”的本地优先开
   - `X-Request-ID` 与脱敏日志，关键接口限流，`/readyz` 就绪检查。
   - Prometheus 业务指标，Grafana 面板 JSON 需要手动导入。
 - **Windows 桌面版**：Wails 壳 + 安装包，可以启停本地服务、选择工作区，并导出脱敏诊断包。
-- **已知限制**：Runner 进程中断后，处于执行中的记录不会自动转为失败；Runner 容器还没有加只读根文件系统和资源限制；Grafana 不包含在 Compose 栈里。
+- **已知限制**：Windows Runner 工作区能力因 NTFS 别名和目录句柄约束尚未完成原生验证而关闭；Runner 进程中断后会把未完成执行标记为 `runner_interrupted`，不会自动重放；Runner 容器还没有加只读根文件系统和资源限制；Grafana 不包含在 Compose 栈里。
 
 ## 本地运行
 
