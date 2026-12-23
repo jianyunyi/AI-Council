@@ -25,6 +25,13 @@ jobs:
         run: |
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web desktop:build
+      - name: Verify desktop frontend is present
+        shell: pwsh
+        run: |
+          $index = Get-Content cmd/aicouncil-desktop/frontend/dist/index.html -Raw
+          if ($index -notmatch 'home-hero|协商钟塔演示') {
+            throw "Desktop frontend export is missing the production command-center design"
+          }
       - name: Read product version
         id: version
         shell: pwsh
