@@ -221,6 +221,100 @@ button.badge[aria-pressed="false"] { opacity: .45; }
   .topbar__brand span { display: none; }
 }
 
+/* Desktop shell reference treatment. The desktop bundle uses a softer,
+   card-led canvas while the browser console keeps the dense operator theme. */
+.app-shell--desktop {
+  --page-bg: #f1f1f3;
+  --page-s1: #ffffff;
+  --page-s2: #f7f7f8;
+  --page-s3: #ececef;
+  --page-line: #e5e5e8;
+  --page-line2: #d7d7dc;
+  --page-text: #16161a;
+  --page-text2: #72727b;
+  --page-text3: #a1a1aa;
+  --page-accent: #16161a;
+  --page-accent-ink: #ffffff;
+  --page-delib: #7957e8;
+  --page-wait: #f0a62b;
+  --page-done: #3aa66a;
+  color-scheme: light;
+  background: var(--page-bg);
+}
+.app-shell--desktop .topbar {
+  height: 64px;
+  padding-inline: 28px;
+  background: rgba(255,255,255,.86);
+  border-bottom-color: transparent;
+  backdrop-filter: blur(18px);
+}
+.app-shell--desktop .topbar__brand { gap: 10px; }
+.app-shell--desktop .topbar__brand strong { font-size: 17px; letter-spacing: -.04em; }
+.app-shell--desktop .topbar__brand span { font-size: 12px; color: var(--page-text2); }
+.app-shell--desktop .sidenav {
+  width: 232px;
+  padding: 22px 14px 28px;
+  background: #f7f7f8;
+  border-right-color: transparent;
+}
+.app-shell--desktop .sidenav h3 {
+  padding: 14px 12px 6px;
+  color: var(--page-text3);
+  letter-spacing: .08em;
+}
+.app-shell--desktop .nav-item {
+  min-height: 38px;
+  padding: 7px 12px;
+  border-left: 0;
+  border-radius: 12px;
+  color: var(--page-text2);
+}
+.app-shell--desktop .nav-item:hover,
+.app-shell--desktop .nav-item[aria-current="page"] {
+  background: #ffffff;
+  color: var(--page-text);
+  box-shadow: 0 3px 14px rgba(29, 29, 38, .06);
+}
+.app-shell--desktop .nav-item[aria-current="page"] { font-weight: 700; }
+.app-shell--desktop .app-main { padding: 30px 34px 64px; }
+.app-shell--desktop .card,
+.app-shell--desktop .panel {
+  border-color: rgba(255,255,255,.9);
+  border-radius: 24px;
+  box-shadow: 0 8px 26px rgba(35, 35, 45, .045);
+}
+.app-shell--desktop .home-hero {
+  min-height: 420px;
+  border: 0;
+  border-radius: 28px;
+  background: linear-gradient(135deg, #ffffff 0%, #f8f7fc 58%, #ece9ff 100%);
+  box-shadow: 0 12px 36px rgba(35, 35, 45, .055);
+}
+.app-shell--desktop .home-hero__eyebrow { color: var(--page-delib); }
+.app-shell--desktop .home-hero__copy h2 { letter-spacing: -.045em; }
+.app-shell--desktop .home-hero .btn.primary,
+.app-shell--desktop .btn.primary {
+  background: #16161a;
+  border-color: #16161a;
+  border-radius: 999px;
+  padding-inline: 18px;
+}
+.app-shell--desktop .kpi {
+  border-radius: 20px;
+  background: #ffffff;
+  border-color: transparent;
+  box-shadow: 0 8px 22px rgba(35, 35, 45, .045);
+}
+.app-shell--desktop .kpi--wait { background: #fff7e7; }
+.app-shell--desktop .runner-state { color: var(--page-text2); }
+.app-shell--desktop .theme-seg { background: #f2f2f4; border: 0; border-radius: 999px; padding: 3px; }
+.app-shell--desktop .theme-seg button { border-radius: 999px; }
+.app-shell--desktop .theme-seg button[aria-pressed="true"] { background: #ffffff; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+@media (max-width: 1023px) {
+  .app-shell--desktop .topbar { padding-inline: 16px; }
+  .app-shell--desktop .app-main { padding: 20px 16px 48px; }
+}
+
 /* Workspace switcher popover (1.2) */
 .ws-button { gap: 8px; }
 .ws-popover {
@@ -400,6 +494,30 @@ tr.clickable { cursor: pointer; }
 }
 
 /* Timeline */
+.trace-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.trace-head h2 { margin-bottom: 2px; }
+.trace-head p { margin-bottom: 0; }
+.trace-total { color: var(--page-text); font-family: var(--font-mono); font-size: 18px; font-variant-numeric: tabular-nums; }
+.trace-board { overflow-x: auto; border: 1px solid var(--page-line); border-radius: var(--radius-m); background: var(--page-bg); padding: 10px 12px 8px; }
+.trace-scale { display: grid; grid-template-columns: 104px repeat(4, 1fr); color: var(--page-text3); font-family: var(--font-mono); font-size: 10px; padding: 0 0 8px; }
+.trace-scale span:not(:first-child) { border-left: 1px solid var(--page-line); padding-left: 8px; }
+.trace-row { display: grid; grid-template-columns: 104px minmax(360px, 1fr); min-height: 48px; border-top: 1px solid var(--page-line); }
+.trace-agent { display: grid; align-content: center; gap: 1px; padding-right: 8px; }
+.trace-agent strong { font-size: 12px; }
+.trace-agent span { color: var(--page-text3); font-size: 10px; }
+.trace-lane { position: relative; min-height: 48px; background: repeating-linear-gradient(90deg, transparent 0 calc(25% - 1px), var(--page-line) 25%); }
+.trace-bar { position: absolute; top: 20px; left: 0; height: 8px; border-radius: 4px; background: var(--page-accent); opacity: .72; }
+.trace-row--violet .trace-bar { background: var(--page-delib); }
+.trace-row--blue .trace-bar { background: var(--page-accent); }
+.trace-row--green .trace-bar { background: var(--page-done); }
+.trace-step { position: absolute; top: 5px; z-index: 1; display: grid; gap: 1px; color: var(--page-text2); font-size: 10px; white-space: nowrap; transform: translateX(-4px); }
+.trace-step i { width: 8px; height: 8px; border: 2px solid var(--page-text); border-radius: 50%; background: var(--page-s1); }
+.trace-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 2px 14px; color: var(--page-text2); font-size: 11px; }
+.trace-summary > span { display: inline-flex; align-items: center; gap: 5px; }
+.trace-summary__latest { margin-left: auto; color: var(--page-text3); font-family: var(--font-mono); }
+.trace-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--page-text3); }
+.trace-dot--live { background: var(--page-done); }
+.trace-dot--event { background: var(--page-accent); }
 .timeline { list-style: none; margin: 0; padding: 0; position: relative; display: grid; gap: 0; }
 .timeline::before { content: ""; position: absolute; left: 5px; top: 8px; bottom: 8px; width: 1px; background: var(--page-line); }
 .timeline li { position: relative; padding: 6px 0 10px 22px; min-width: 0; }
