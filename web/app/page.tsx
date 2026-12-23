@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import {useWorkspace} from '@/components/app-shell'
+import {CouncilTower} from '@/components/council-tower'
 import {TaskLink} from '@/components/task-link'
 import {StatusBadge} from '@/components/ui'
 import {stageIndexOf, STAGES, summaryScale, uiStateOf} from '@/lib/task-state'
@@ -30,6 +31,22 @@ export default function Home() {
           <Link className="btn primary" href="/tasks/new">＋ 新建任务</Link>
         </div>
       </div>
+
+      <section className="home-hero" aria-labelledby="home-hero-title">
+        <div className="home-hero__copy">
+          <span className="home-hero__eyebrow">AI COUNCIL · HUMAN APPROVAL WORKFLOW</span>
+          <h2 id="home-hero-title">让多模型协商，<br />让人掌握执行权。</h2>
+          <p>独立提案、匿名互审、裁判决策。计划经过你审阅批准后，才会进入受控执行。</p>
+          <Link className="btn primary" href="/tasks/new">开始一次协商 <span aria-hidden="true">↗</span></Link>
+          <div className="home-hero__steps" aria-label="协商流程">
+            <span>01 提案</span><i aria-hidden="true" />
+            <span>02 互审</span><i aria-hidden="true" />
+            <span>03 裁决</span><i aria-hidden="true" />
+            <span>04 人工批准</span>
+          </div>
+        </div>
+        <div className="home-hero__visual"><CouncilTower /></div>
+      </section>
 
       <section className="kpi-grid" aria-label="任务概览">
         <Link className="kpi kpi--wait" href="/tasks">
