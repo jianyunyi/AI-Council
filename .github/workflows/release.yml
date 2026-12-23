@@ -73,6 +73,16 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/aicouncil-web:${{ github.sha }}
           sbom: true
           provenance: mode=max
+      - name: Build Prometheus image (local, not yet published)
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.prometheus
+          push: false
+          load: true
+          tags: ghcr.io/${{ github.repository_owner }}/aicouncil-prometheus:${{ github.sha }}
+          sbom: true
+          provenance: mode=max
       - name: Prepare ephemeral Compose smoke environment
         shell: bash
         run: |
@@ -86,6 +96,8 @@ jobs:
               image: ghcr.io/${{ github.repository_owner }}/aicouncil-council:${{ github.sha }}
             runner:
               image: ghcr.io/${{ github.repository_owner }}/aicouncil-runner:${{ github.sha }}
+            prometheus:
+              image: ghcr.io/${{ github.repository_owner }}/aicouncil-prometheus:${{ github.sha }}
           YAML
       - name: Start locally built images
         run: |
@@ -103,7 +115,7 @@ jobs:
       - name: Publish images only after smoke passed
         if: success()
         run: |
-          for svc in council runner web; do
+          for svc in council runner web prometheus; do
             docker push "ghcr.io/${{ github.repository_owner }}/aicouncil-${svc}:${{ github.sha }}"
           done
       - name: Stop disposable smoke stack and remove its data
