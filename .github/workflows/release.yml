@@ -26,6 +26,10 @@ jobs:
       TLS_CERT_DIRECTORY: /tmp/aicouncil-certs
       WORKSPACE_DIRECTORY: /tmp/aicouncil-workspaces
       PUBLIC_BASE_URL: https://localhost
+      # GitHub-hosted runners can have 80/443 occupied by another service.
+      # Keep the disposable smoke ingress isolated from the host defaults.
+      CADDY_HTTP_PORT: 18080
+      CADDY_HTTPS_PORT: 18443
       GITHUB_OAUTH_CLIENT_ID: release-smoke-client
       GITHUB_OAUTH_CLIENT_SECRET: synthetic-release-smoke-client-secret
     steps:
@@ -106,7 +110,7 @@ jobs:
         shell: pwsh
         run: >-
           ./deploy/smoke-test.ps1
-          -BaseUrl https://localhost
+          -BaseUrl https://localhost:18443
           -AdminSubject $env:COUNCIL_BOOTSTRAP_SUBJECT
           -AdminPassword $env:COUNCIL_BOOTSTRAP_PASSWORD
           -ProjectName aicouncil-release
